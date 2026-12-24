@@ -44,8 +44,17 @@ case "$1" in
     find "$L/share/doc" -iname 'COPYING*' -exec cp {} "$OUT/" \; 2>/dev/null || true
     ;;
   windows-x64)
-    (cd "$WORK" && unzip -q "$FILE" -d x)
-    SRC="$(dirname "$(find "$WORK/x" -iname clamd.exe | head -1)")"
+    # Git Bash may come without unzip (GitHub's Windows runners do), and its
+    # own tar can't read zip files; Windows' tar.exe can.
+    mkdir "$WORK/x"
+    if command -v unzip >/dev/null; then
+      (cd "$WORK" && unzip -q "$FILE" -d x)
+    else
+      (cd "$WORK" && "$(cygpath -S)/tar.exe" -xf "$FILE" -C x)
+    fi
+    CLAMD="$(find "$WORK/x" -iname clamd.exe | head -1)"
+    [ -n "$CLAMD" ] || { echo "no clamd.exe in $FILE" >&2; exit 1; }
+    SRC="$(dirname "$CLAMD")"
     cp -R "$SRC"/. "$OUT/"
     ;;
 esac
