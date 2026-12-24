@@ -2,9 +2,11 @@
 // re-rendered on its own so typing in search or compose never loses focus.
 
 import { api, listen } from "./api.js";
-import { $, choose, html, on, put, raw } from "./dom.js";
+import { $, ask, choose, html, on, put, raw } from "./dom.js";
 import { addrList, avatar, bytes, folderLabel, icon, longDate, shortDate } from "./format.js";
-import { openCompose, openRules, openSettings, openSetup, ruleFromMessage } from "./dialogs.js";
+import { closeCompose, composing, mailtoFields, openCompose, openDraft } from "./compose.js";
+import { formatAddr } from "./recipients.js";
+import { openRules, openSettings, openSetup, ruleFromMessage } from "./dialogs.js";
 import { eventWhen, refreshCalendar, rsvpButtons, showCalendar, showEventDay } from "./calendar.js";
 import { leaveContacts, openContactFor, showContacts, syncPhoneContacts } from "./contacts.js";
 
@@ -75,7 +77,7 @@ const closers = {
   thread: () => closeThread(),
   drawer: () => { S.drawer = false; layoutState(); },
   modal: () => put("#modal", ""),
-  compose: () => put("#compose", ""),
+  compose: () => closeCompose(),
   contact: () => document.dispatchEvent(new Event("contact-back")),
   jumper: () => document.dispatchEvent(new Event("jumper-back")),
   picks: () => { clearPicks(); renderList(); },
@@ -254,7 +256,7 @@ function scheduleFind() {
 
 // Ctrl/Cmd+F (also inside a mail's frame), Enter / Shift+Enter, Esc.
 function findKeys(e) {
-  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f" && S.messages.length && !$("#modal").childElementCount && !$("#compose").childElementCount) {
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "f" && S.messages.length && !$("#modal").childElementCount && !composing()) {
     e.preventDefault();
     openFind();
   }
@@ -508,7 +510,7 @@ async function openThread(ref, focusId = null) {
   // The newest message is open; other unread ones too, unless there are so
   // many that the conversation would be a wall of text.
   const unseen = S.messages.filter((m) => !m.seen).length;
-  S.messages.forEach((m, i) => (S.expanded[m.id] = (!S.hits.size && i === S.messages.length - 1) || (!m.seen && unseen <= 3) || m.id === focusId || S.hits.has(m.id)));
+  S.messages.forEach((m) => (S.expanded[m.id] = (!S.hits.size && m === newestMail(S.messages)) || (!m.seen && unseen <= 3) || m.id === focusId || S.hits.has(m.id)));
   S.focusMsg = focusId;
   S.children[ref] = S.messages;
   renderReader();
@@ -597,7 +599,7 @@ function renderFolders() {
           data-click="folder" data-dragover="folderover" data-dragleave="folderleave" data-drop="folderdrop" data-name="${f.name}">
           ${icon(FOLDER_ICONS.includes(f.special) ? f.special : "folder", 16)}
           <span class="label ellipsis">${folderLabel(f)}</span>
-          ${f.unread ? html`<span class="count">${f.unread}</span>` : ""}
+          ${f.special === "drafts" ? f.total ? html`<span class="count" title="Drafts">${f.total}</span>` : "" : f.unread ? html`<span class="count">${f.unread}</span>` : ""}
         </button>`;
       })}
     </nav>
@@ -615,6 +617,7 @@ function renderList() {
   const title = S.folder === UNIFIED ? "All inboxes" : f ? folderLabel(f) : S.folder.toUpperCase() === "INBOX" ? "Inbox" : S.folder;
   put("#list-title", title);
   put("#mobile-title", title);
+  const drafts = inDrafts();
   put("#threads", S.threads.length ? S.threads.map((t) => html`
     <div class="item ${t.ref === S.selected ? "sel" : ""} ${t.unread ? "unread" : ""} ${S.picked.has(t.ref) ? "picked" : ""}" role="option"
       aria-selected="${picking() ? S.picked.has(t.ref) : t.ref === S.selected}" draggable="${FINE_POINTER && !picking()}"
@@ -628,7 +631,7 @@ function renderList() {
       ${picking() ? pickBox(S.picked.has(t.ref), S.pickedMsgs.has(t.ref)) : ""}
       ${avatar(t.participants[0] ?? "?")}
       <div class="main">
-        <div class="row"><span class="who ellipsis">${t.participants.join(", ")}</span>
+        <div class="row"><span class="who ellipsis">${drafts ? html`<span class="draft-tag">Draft</span> ${t.participants.join(", ") || "(nobody yet)"}` : t.participants.join(", ")}</span>
           ${t.count > 1 ? html`<span class="count">${t.count}</span>` : ""}</div>
         <div class="row"><span class="subject ellipsis">${t.subject || "(no subject)"}</span>
           ${t.has_attachments ? icon("clip", 13) : ""}
@@ -677,6 +680,7 @@ function renderPickBar() {
       <option value="">Move…</option>${folders.map((f) => html`<option value="${f.name}">${folderLabel(f)}</option>`)}</select>`}`);
 }
 
+const inDrafts = () => S.folders.find((f) => f.name === S.folder)?.special === "drafts";
 const picking = () => S.picked.size > 0 || S.pickedMsgs.size > 0;
 function clearPicks() { S.picked.clear(); S.pickedMsgs.clear(); }
 // A check box: ticked, partly ticked (some messages of the conversation), or empty.
@@ -1030,7 +1034,19 @@ function scanBadge(m) {
   return html`<span class="scan wait" title="Not checked yet: ${v.reason}">${icon("shield", 12)} Not scanned yet</span>`;
 }
 
+// An answer you started, inside its conversation.
+function renderDraft(m) {
+  return html`<article id="msg-${m.id}" class="card draft-card ${m.id === S.focusMsg ? "focus" : ""}" data-click="draft-open" data-id="${m.id}">
+    ${icon("drafts", 18)}
+    <div class="who"><div class="ellipsis"><span class="draft-tag">Draft</span> ${m.to.length ? `To: ${addrList(m.to)}` : "(nobody yet)"}${m.has_attachments ? html` ${icon("clip", 13)}` : ""}</div>
+      <div class="muted small ellipsis">${m.snippet || "(empty)"}</div></div>
+    <button class="btn" data-click="draft-open" data-id="${m.id}">Continue writing</button>
+    <button class="icon-btn" title="Discard this draft" aria-label="Discard this draft" data-click="draft-discard" data-id="${m.id}">${icon("trash")}</button>
+  </article>`;
+}
+
 function renderMessage(m) {
+  if (m.draft) return renderDraft(m);
   const open = S.expanded[m.id];
   const name = m.from.name || m.from.email;
   // Messages with deceptive links open as plain text, so real addresses show.
@@ -1108,6 +1124,9 @@ function isHitAttachment(a) {
   return words.some((w) => a.name.toLowerCase().includes(w));
 }
 
+/** The newest message that isn't a draft (which can't be answered). */
+const newestMail = (ms) => ms.findLast((m) => !m.draft) ?? ms[ms.length - 1];
+
 function renderReader() {
   const ms = S.messages;
   if (!ms.length) {
@@ -1116,7 +1135,7 @@ function renderReader() {
       : html`<div class="placeholder muted">${icon("read", 48)}<p>Select a conversation to read</p></div>`);
     return;
   }
-  const last = ms[ms.length - 1];
+  const last = newestMail(ms);
   const subject = ms[0].subject.replace(/^((re|fw|fwd|aw|res|enc)(\[\d+\])?:\s*)+/i, "");
   put("#reader", html`
     <div class="pane">
@@ -1146,7 +1165,7 @@ function renderReader() {
       </div>
       <h1 class="subject">${subject || "(no subject)"}</h1>
       <!-- Newest first, so replying to it sits at the top. -->
-      <div class="quick-reply">
+      <div class="quick-reply" ${last.draft ? "hidden" : ""}>
         <button class="btn" data-click="reply" data-id="${last.id}">${icon("reply", 15)} Reply</button>
         <button class="btn" data-click="reply-all" data-id="${last.id}">${icon("replyall", 15)} Reply all</button>
         <button class="btn" data-click="forward" data-id="${last.id}">${icon("forward", 15)} Forward</button>
@@ -1162,7 +1181,8 @@ function renderReader() {
         if (!a) return;
         e.preventDefault();
         const href = a.getAttribute("href").trim();
-        if (/^(https?:|mailto:)/i.test(href)) guard(api.openLink(href));
+        if (/^mailto:/i.test(href)) openCompose({ account_id: replyAccount()?.id, ...mailtoFields(href) });
+        else if (/^https?:/i.test(href)) guard(api.openLink(href));
       };
       try {
         f.contentDocument.addEventListener("click", onLink);
@@ -1185,6 +1205,7 @@ function renderReader() {
 // refused when sending, so they become spaces.
 const prefixed = (p, s) => { s = s.replace(/[\r\n]+/g, " "); return new RegExp(`^${p}:`, "i").test(s) ? s : `${p}: ${s}`; };
 const quoteBody = (m) => `\n\n-----\nOn ${longDate(m.date)}, ${m.from.name || m.from.email} wrote:\n` + m.body_text.split("\n").map((l) => `> ${l}`).join("\n");
+const addrField = (list) => list.map(formatAddr).join(", ");
 const msgById = (el) => S.messages.find((m) => m.id === +el.dataset.id);
 
 /**
@@ -1192,7 +1213,7 @@ const msgById = (el) => S.messages.find((m) => m.id === +el.dataset.id);
  * message in the thread was sent to (or from), else the thread's account.
  */
 function replyAccount() {
-  const latest = S.messages[S.messages.length - 1];
+  const latest = newestMail(S.messages);
   const addrs = latest ? [...latest.to, ...latest.cc, latest.from].map((a) => a.email.toLowerCase()) : [];
   return S.accounts.find((a) => addrs.includes(a.email.toLowerCase())) ?? accountById(S.viewAcct) ?? S.account;
 }
@@ -1203,7 +1224,7 @@ function reply(m, all) {
   const cc = all ? [...m.to, ...m.cc].filter((a) => !mine.has(a.email.toLowerCase()) && a.email !== m.from.email) : [];
   // Replying to your own message (from Sent) goes back to its recipients.
   const to = mine.has(m.from.email.toLowerCase()) ? m.to : [m.from];
-  openCompose({ to: addrList(to), cc: addrList(cc), subject: prefixed("RE", m.subject), body: quoteBody(m), reply_to_message: m.id, account_id: from?.id, reply_account_id: S.viewAcct });
+  openCompose({ to: addrField(to), cc: addrField(cc), subject: prefixed("RE", m.subject), body: quoteBody(m), reply_to_message: m.id, account_id: from?.id, reply_account_id: S.viewAcct });
 }
 
 // ---- events ------------------------------------------------------------------
@@ -1256,8 +1277,40 @@ on("click", "thread", (el, e) => {
   if (e.target.closest("[data-kind], [data-click=thread-expand]")) return;
   // While picking, a tap adds or removes; Ctrl/Cmd-click picks on desktop.
   if (picking() || e.ctrlKey || e.metaKey) return togglePick(el.dataset.key);
+  // A draft opens ready to go on writing.
+  const t = S.threads.find((x) => x.ref === el.dataset.key);
+  if (inDrafts() && t?.count === 1) return openDraft(t.acct, t.latest_id);
   openThread(el.dataset.key);
 });
+on("click", "draft-open", (el) => {
+  const m = S.messages.find((x) => x.id === +el.dataset.id);
+  if (m) openDraft(m.account_id, m.id);
+});
+on("click", "draft-discard", async (el, e) => {
+  e.stopPropagation();
+  const m = S.messages.find((x) => x.id === +el.dataset.id);
+  if (!m || !(await ask("Discard this draft?", "Discard"))) return;
+  await guard(api.remove(m.account_id, [m.id]));
+  draftsMoved();
+});
+
+// A draft was saved, sent or discarded: the lists show it, and so does the
+// open conversation if it's part of it.
+async function draftsMoved() {
+  refreshFolders();
+  refreshThreads();
+  const ref = S.selected;
+  if (!ref || S.loading) return;
+  const [acct, key] = splitRef(ref);
+  const now = await guard(api.openThread(acct, key));
+  if (!now || S.selected !== ref || S.loading) return;
+  if (!now.length) return closeThread();
+  const sig = (ms) => ms.map((m) => `${m.id}/${m.date}`).join();
+  if (sig(now) === sig(S.messages)) return;
+  S.messages = S.children[ref] = now;
+  renderReader();
+}
+document.addEventListener("drafts-changed", draftsMoved);
 on("click", "thread-expand", async (el, e) => {
   e.stopPropagation();
   const key = el.closest("[data-key]").dataset.key;
@@ -1330,7 +1383,8 @@ on("click", "reply", (el) => reply(msgById(el), false));
 on("click", "reply-all", (el) => reply(msgById(el), true));
 on("click", "forward", (el) => {
   const m = msgById(el);
-  openCompose({ account_id: replyAccount()?.id, subject: prefixed("FW", m.subject), body: `\n\n-----\nFrom: ${addrList([m.from])}\nSent: ${longDate(m.date)}\nTo: ${addrList(m.to)}\nSubject: ${m.subject}\n\n${m.body_text}\n${m.quoted_text}` });
+  openCompose({ account_id: replyAccount()?.id, subject: prefixed("FW", m.subject), body: `\n\n-----\nFrom: ${addrList([m.from])}\nSent: ${longDate(m.date)}\nTo: ${addrList(m.to)}\nSubject: ${m.subject}\n\n${m.body_text}\n${m.quoted_text}`,
+    forward: { id: m.id, attachments: m.attachments } });
 });
 on("click", "make-rule", (el) => { S.menuFor = null; openRules(ruleFromMessage(msgById(el))); });
 on("click", "msg-delete", (el) => act("delete", [+el.dataset.id]));
@@ -1433,7 +1487,7 @@ on("input", "search", (el) => {
 
 // Keyboard: j/k or arrows move through conversations, Delete removes.
 document.addEventListener("keydown", (e) => {
-  if (e.target.closest("input, textarea, select, [contenteditable]") || $("#modal").childElementCount || $("#compose").childElementCount) return;
+  if (e.target.closest("input, textarea, select, [contenteditable]") || $("#modal").childElementCount || composing()) return;
   const i = S.threads.findIndex((t) => t.ref === S.selected);
   if ((e.key === "ArrowDown" || e.key === "j") && S.threads.length) { e.preventDefault(); openThread(S.threads[Math.min(i + 1, S.threads.length - 1)].ref); }
   if ((e.key === "ArrowUp" || e.key === "k") && S.threads.length) { e.preventDefault(); openThread(S.threads[Math.max(i - 1, 0)].ref); }

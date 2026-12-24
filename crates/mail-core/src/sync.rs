@@ -149,12 +149,16 @@ pub async fn sync_account(store: &Mutex<Store>, account: &Account, password: &Cr
     // Replay actions and send mail queued while offline, first.
     let replayed = crate::ops::flush_pending(store, account, password).await;
     let sent = crate::ops::flush_outbox(store, account, password).await;
+    let drafts = crate::ops::flush_drafts(store, account, password).await;
     let mut report = match account.incoming_protocol {
         Protocol::Imap => sync_imap(store, account, password).await?,
         Protocol::Pop3 => sync_pop3(store, account, password).await?,
     };
     if let Err(e) = sent {
         report.errors.push(format!("Outbox: {e}"));
+    }
+    if let Err(e) = drafts {
+        report.errors.push(format!("Drafts: {e}"));
     }
     if let Err(e) = replayed {
         report.errors.push(format!("Offline changes: {e}"));
@@ -199,11 +203,29 @@ async fn sync_imap(store: &Mutex<Store>, account: &Account, password: &Credentia
     for f in order {
         if let Err(e) = sync_imap_folder(&mut c, store, account, &f.name, &f.raw_name, &rules, &mut report).await {
             report.errors.push(format!("{}: {e}", f.name));
+        } else if f.special_use() == Some("drafts") {
+            if let Err(e) = drop_gone_drafts(&mut c, store, account, &f.name, &f.raw_name).await {
+                report.errors.push(format!("{}: {e}", f.name));
+            }
         }
         report.folders += 1;
     }
     c.logout().await?;
     Ok(report)
+}
+
+/// Drafts sent or deleted on another device disappear here too (going on
+/// with one of those could send it twice).
+async fn drop_gone_drafts(c: &mut ImapClient<MailStream>, store: &Mutex<Store>, account: &Account, name: &str, raw_name: &str) -> Result<()> {
+    // Before asking the server, so a draft uploaded meanwhile isn't missed.
+    let known = lock(store)?.uids_in_folder(account.id, name)?;
+    if known.is_empty() {
+        return Ok(());
+    }
+    let info = c.select(raw_name).await?;
+    let on_server = if info.exists == 0 { Default::default() } else { c.uid_search_since(None).await?.into_iter().collect() };
+    lock(store)?.retain_drafts(account.id, name, &known, &on_server, info.uidnext)?;
+    Ok(())
 }
 
 async fn sync_imap_folder(

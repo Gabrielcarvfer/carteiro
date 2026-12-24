@@ -57,7 +57,7 @@ async fn setup(user: &str, protocol: Protocol) -> (Mutex<Store>, Account) {
 }
 
 fn draft(to: &str, subject: &str, body: &str) -> Draft {
-    Draft { to: to.into(), cc: String::new(), bcc: String::new(), subject: subject.into(), body: body.into(), reply_to_message: None }
+    Draft { to: to.into(), cc: String::new(), bcc: String::new(), subject: subject.into(), body: body.into(), reply_to_message: None, files: Vec::new() }
 }
 
 fn inbox_subjects(store: &Mutex<Store>, a: &Account) -> Vec<String> {
@@ -327,4 +327,45 @@ async fn older_mail_on_request_and_offline_progress() {
     assert!(report.downloaded >= 5, "{report:?}");
     assert!(seen.iter().any(|(phase, _, total)| *phase == "downloading" && *total >= 5), "progress reported: {seen:?}");
     assert!(seen.iter().all(|(_, done, total)| done <= total));
+}
+
+#[tokio::test]
+#[ignore]
+async fn drafts_go_to_the_server_and_are_replaced_there() {
+    let (one, alice) = setup("alice", Protocol::Imap).await;
+    let (two, alice2) = setup("alice", Protocol::Imap).await;
+    let subject = unique("Draft");
+    let subjects = |s: &Mutex<Store>, a: &Account| -> Vec<String> {
+        let folder = s.lock().unwrap().folder_by_special(a.id, "drafts").unwrap().map(|f| f.name).unwrap_or_default();
+        s.lock().unwrap().messages_in_folder(a.id, &folder).unwrap().into_iter().map(|m| m.subject).filter(|x| x.starts_with(&subject)).collect()
+    };
+    // Saved twice, uploaded after each: the other device sees one draft.
+    let id = ops::save_draft(&one, &alice, &draft("bob@carteiro.test", &subject, "v1"), None).unwrap();
+    assert_eq!(ops::flush_drafts(&one, &alice, &pw("alice")).await.unwrap(), 1);
+    sync::sync_account(&two, &alice2, &pw("alice")).await.unwrap();
+    assert_eq!(subjects(&two, &alice2), [subject.as_str()]);
+    let mut v2 = draft("bob@carteiro.test, half", &format!("{subject} v2"), "v2");
+    v2.bcc = "eva@carteiro.test".into();
+    let big = vec![7u8; 300_000];
+    v2.files = vec![ops::attach_piece(&one, None, "relatório.bin", "application/octet-stream", &big).unwrap().id];
+    assert_eq!(ops::save_draft(&one, &alice, &v2, Some(id)).unwrap(), id);
+    let r = sync::sync_account(&one, &alice, &pw("alice")).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert_eq!(subjects(&one, &alice), [format!("{subject} v2")], "not listed twice after a sync");
+    sync::sync_account(&two, &alice2, &pw("alice")).await.unwrap();
+    assert_eq!(subjects(&two, &alice2), [format!("{subject} v2")], "the older copy is gone");
+    // Opened and sent on the other device: gone on this one.
+    let there = {
+        let st = two.lock().unwrap();
+        let f = st.folder_by_special(alice2.id, "drafts").unwrap().unwrap().name;
+        let m = st.messages_in_folder(alice2.id, &f).unwrap().into_iter().find(|m| m.subject.starts_with(&subject)).unwrap();
+        m.id
+    };
+    let open = ops::load_draft(&two, &alice2, &pw("alice"), there).await.unwrap();
+    assert_eq!((open.draft.body.as_str(), open.draft.bcc.as_str(), open.partial), ("v2", "eva@carteiro.test", false));
+    assert_eq!((open.attachments[0].name.as_str(), open.attachments[0].size), ("relatório.bin", 300_000), "attachments come along");
+    ops::remove_draft(&two, &alice2, &pw("alice"), there).await.unwrap();
+    let r = sync::sync_account(&one, &alice, &pw("alice")).await.unwrap();
+    assert!(r.errors.is_empty(), "{r:?}");
+    assert!(subjects(&one, &alice).is_empty(), "sent elsewhere: no longer a draft here");
 }

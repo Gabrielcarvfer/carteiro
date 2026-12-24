@@ -58,6 +58,8 @@ pub struct MessageView {
     pub invites: Vec<crate::store::StoredEvent>,
     /// Bcc recipients, when the message names them (your sent copies).
     pub bcc: Vec<crate::message::Addr>,
+    /// In the Drafts folder: not sent yet.
+    pub draft: bool,
 }
 
 /// After a clean scan: the message's text becomes searchable and its
@@ -125,7 +127,7 @@ pub fn missing_quote_levels(refs: &[String], present: &HashSet<&str>, has_quote:
     refs.iter().rev().take_while(|r| !present.contains(r.as_str())).count() as u32
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Draft {
     pub to: String,
     #[serde(default)]
@@ -136,6 +138,9 @@ pub struct Draft {
     pub body: String,
     #[serde(default)]
     pub reply_to_message: Option<i64>,
+    /// Attachments, by their ids in the store (`Store::add_draft_file`).
+    #[serde(default)]
+    pub files: Vec<i64>,
 }
 
 /// Groups messages by folder, keeping only those with a known UID.
@@ -333,6 +338,10 @@ async fn build_views(store: &Mutex<Store>, msgs: Vec<StoredMessage>, scanner: &S
     let mut views = Vec::with_capacity(msgs.len());
     let ids: Vec<String> = msgs.iter().map(|m| m.message_id.clone()).collect();
     let present: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let drafts = match msgs.first() {
+        Some(m) => lock(store)?.folder_by_special(m.account_id, "drafts")?.map(|f| f.name),
+        None => None,
+    };
     for m in msgs {
         let refs = lock(store)?.refs_of(m.id)?;
         let raw = lock(store)?.raw(m.id)?;
@@ -360,6 +369,7 @@ async fn build_views(store: &Mutex<Store>, msgs: Vec<StoredMessage>, scanner: &S
                 let has_quote = !quoted.is_empty() || body.html.as_deref().is_some_and(|h| h.contains("<blockquote") || h.contains("gmail_quote") || h.contains("divRplyFwdMsg"));
                 MessageView {
                     bcc: crate::message::bcc_of(&raw),
+                    draft: drafts.as_ref() == Some(&m.folder),
                     msg: m,
                     body_text: new,
                     quote_missing: missing_quote_levels(&refs, &present, has_quote),
@@ -374,6 +384,7 @@ async fn build_views(store: &Mutex<Store>, msgs: Vec<StoredMessage>, scanner: &S
                 }
             }
             None => MessageView {
+                draft: drafts.as_ref() == Some(&m.folder),
                 body_text: m.snippet.clone(),
                 msg: m,
                 quoted_text: String::new(),
@@ -604,6 +615,19 @@ pub async fn send(store: &Mutex<Store>, account: &Account, password: &Credential
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return Err(Error::Other("Add at least one recipient".into()));
     }
+    if lock(store)?.draft_files(&draft.files)?.len() != draft.files.len() {
+        return Err(Error::Other("An attachment is missing: remove it and add it again".into()));
+    }
+    let text = if account.signature.is_empty() { draft.body.clone() } else { format!("{}\n\n-- \n{}", draft.body, account.signature) };
+    // Bcc stays out of what's sent.
+    let bytes = write_message(store, account, draft, &to, &cc, &[], &draft.subject, &text)?;
+    let rcpts: Vec<String> = to.iter().chain(&cc).chain(&bcc).map(|a| a.email.clone()).collect();
+    deliver(store, account, password, &rcpts, bytes).await
+}
+
+/// The message for a draft, linked to the one it answers.
+#[allow(clippy::too_many_arguments)]
+fn write_message(store: &Mutex<Store>, account: &Account, draft: &Draft, to: &[Addr], cc: &[Addr], bcc: &[Addr], subject: &str, text: &str) -> Result<Vec<u8>> {
     let (parent, mut refs) = match draft.reply_to_message {
         Some(id) => {
             let st = lock(store)?;
@@ -618,19 +642,231 @@ pub async fn send(store: &Mutex<Store>, account: &Account, password: &Credential
         refs.push(p.message_id.clone());
     }
     let from = Addr { name: account.name.clone(), email: account.email.clone() };
-    let text = if account.signature.is_empty() { draft.body.clone() } else { format!("{}\n\n-- \n{}", draft.body, account.signature) };
+    let files = lock(store)?.draft_files_data(&draft.files)?;
     let (_, bytes) = build_message(&Outgoing {
         from: &from,
-        to: &to,
-        cc: &cc,
-        subject: &draft.subject,
-        text: &text,
+        to,
+        cc,
+        bcc,
+        subject,
+        text,
         in_reply_to: parent.as_ref().map(|p| p.message_id.as_str()),
         references: &refs,
         calendar: None,
+        files: &files,
     })?;
-    let rcpts: Vec<String> = to.iter().chain(&cc).chain(&bcc).map(|a| a.email.clone()).collect();
-    deliver(store, account, password, &rcpts, bytes).await
+    Ok(bytes)
+}
+
+// ---- drafts ------------------------------------------------------------------------
+//
+// A draft is a message in the Drafts folder, so it's listed, searched and
+// synced like any other. Saving only touches this device (it happens while
+// typing); `flush_drafts` then gives the server the latest version, when a
+// draft is closed and on every sync.
+
+/// The account's Drafts folder, made here if there's none yet.
+fn drafts_folder(st: &Store, account_id: i64) -> Result<crate::store::FolderInfo> {
+    if let Some(f) = st.folder_by_special(account_id, "drafts")? {
+        return Ok(f);
+    }
+    st.upsert_folder(account_id, "Drafts", "Drafts", None, Some("drafts"))?;
+    st.folder(account_id, "Drafts")?.ok_or_else(|| Error::Other("No Drafts folder".into()))
+}
+
+/// Whether `id` is (still) a message in the account's Drafts folder.
+fn is_draft(st: &Store, account_id: i64, id: i64) -> Result<bool> {
+    let drafts = st.folder_by_special(account_id, "drafts")?.map(|f| f.name);
+    Ok(st.message(id)?.is_some_and(|m| m.account_id == account_id && Some(m.folder) == drafts))
+}
+
+/// Saves a draft on this device, over draft `id` if it's still there.
+/// Anything typed is accepted: half-typed addresses are kept as they are.
+/// Returns the draft's id.
+pub fn save_draft(store: &Mutex<Store>, account: &Account, draft: &Draft, id: Option<i64>) -> Result<i64> {
+    let [to, cc, bcc] = [&draft.to, &draft.cc, &draft.bcc].map(|l| {
+        let mut l = crate::message::parse_address_list_lenient(l);
+        l.retain(|a| crate::net::check_line(&a.name).is_ok());
+        l
+    });
+    let subject = draft.subject.replace(['\r', '\n', '\0'], " ");
+    let bytes = write_message(store, account, draft, &to, &cc, &bcc, &subject, &draft.body)?;
+    let st = lock(store)?;
+    let folder = drafts_folder(&st, account.id)?;
+    let id = match id {
+        Some(id) if is_draft(&st, account.id, id)? => Some(id),
+        _ => None, // sent or deleted meanwhile (or another account's): a new one
+    };
+    st.put_draft(id, account.id, &folder.name, &serde_json::to_string(draft)?, &draft.files, &bytes)
+}
+
+/// A draft opened to go on writing it.
+#[derive(Debug, Clone, Serialize)]
+pub struct OpenDraft {
+    #[serde(flatten)]
+    pub draft: Draft,
+    pub attachments: Vec<crate::store::DraftFile>,
+    /// It has formatting (written in another app), which can't be edited
+    /// here: only its text and files were taken, and it must not be
+    /// overwritten.
+    pub partial: bool,
+}
+
+pub async fn load_draft(store: &Mutex<Store>, account: &Account, password: &Credential, id: i64) -> Result<OpenDraft> {
+    let gone = || Error::Other("This draft isn't here any more (sent or deleted)".into());
+    let m = lock(store)?.message(id)?.filter(|m| m.account_id == account.id).ok_or_else(gone)?;
+    if !m.has_raw && account.incoming_protocol == Protocol::Imap {
+        fetch_bodies(store, account, password, std::slice::from_ref(&m)).await?;
+    }
+    let st = lock(store)?;
+    let raw = st.raw(id)?.ok_or_else(|| Error::Other("This draft isn't downloaded yet".into()))?;
+    let meta = parse_meta(&raw);
+    // By Message-ID: ids of cached messages don't last.
+    let parent = match meta.in_reply_to.first() {
+        Some(p) => st.message_by_message_id(account.id, p)?,
+        None => None,
+    };
+    if let Some(d) = st.draft_data(id)?.and_then(|d| serde_json::from_str::<Draft>(&d).ok()) {
+        let attachments = st.draft_files(&d.files)?;
+        return Ok(OpenDraft { draft: Draft { reply_to_message: parent, files: attachments.iter().map(|f| f.id).collect(), ..d }, attachments, partial: false });
+    }
+    let body = parse_body(&raw);
+    let text = body.text.or_else(|| body.html.as_deref().map(crate::safety::strip_tags)).unwrap_or_default();
+    let mut files = Vec::new();
+    for (info, (name, data)) in body.attachments.iter().zip(crate::message::all_attachments(&raw)) {
+        files.push(st.add_draft_file(None, &name, &info.mime, &data)?);
+    }
+    let mut text = text.replace("\r\n", "\n");
+    if text.ends_with('\n') {
+        text.pop(); // the one that ends every message
+    }
+    Ok(OpenDraft {
+        attachments: st.draft_files(&files)?,
+        draft: Draft {
+            to: crate::message::format_address_list(&meta.to),
+            cc: crate::message::format_address_list(&meta.cc),
+            bcc: crate::message::format_address_list(&crate::message::bcc_of(&raw)),
+            subject: meta.subject,
+            body: text,
+            reply_to_message: parent,
+            files,
+        },
+        partial: body.html.is_some(),
+    })
+}
+
+/// The largest file that can be attached (few servers take even 50 MB).
+pub const MAX_ATTACHMENT: u64 = 100 << 20;
+
+/// A piece of a file being attached (the interface hands them over in
+/// pieces). Returns the file's id, to pass with the next piece.
+pub fn attach_piece(store: &Mutex<Store>, id: Option<i64>, name: &str, mime: &str, data: &[u8]) -> Result<crate::store::DraftFile> {
+    let st = lock(store)?;
+    let had = match id {
+        Some(id) => st.draft_files(&[id])?.first().map_or(0, |f| f.size),
+        None => 0,
+    };
+    if had + data.len() as u64 > MAX_ATTACHMENT {
+        return Err(Error::Other(format!("\"{name}\" is too large to send by email")));
+    }
+    let id = st.add_draft_file(id, name, mime, data)?;
+    st.draft_files(&[id])?.pop().ok_or_else(|| Error::Other("Attachment not saved".into()))
+}
+
+/// Attaches a file from a message (forwarding it), with the same checks as
+/// saving it.
+pub async fn attach_from_message(store: &Mutex<Store>, message_id: i64, index: usize, scanner: &ScannerConfig) -> Result<crate::store::DraftFile> {
+    let (name, data) = checked_attachment(store, message_id, index, scanner).await?;
+    let raw = lock(store)?.raw(message_id)?.unwrap_or_default();
+    let mime = parse_body(&raw).attachments.get(index).map(|a| a.mime.clone()).unwrap_or_default();
+    attach_piece(store, None, &name, &mime, &data)
+}
+
+/// Removes a draft that was sent (or replaced), here and on the server, for
+/// good. Anything that isn't a draft is left alone.
+pub async fn remove_draft(store: &Mutex<Store>, account: &Account, password: &Credential, id: i64) -> Result<()> {
+    let m = {
+        let st = lock(store)?;
+        if !is_draft(&st, account.id, id)? {
+            return Ok(());
+        }
+        let m = st.messages(&[id])?;
+        st.delete_message(id)?;
+        m
+    };
+    let op = PendingOp::Expunge { targets: targets(&m) };
+    if run_or_queue(store, account, password, op.clone()).await.is_err() {
+        queue(store, account.id, &op)?; // tried again at the next sync
+    }
+    Ok(())
+}
+
+/// One upload at a time: closing a draft and a sync could both send it.
+static UPLOADING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Puts drafts changed here in the server's Drafts folder, replacing its
+/// older copies. Returns how many.
+pub async fn flush_drafts(store: &Mutex<Store>, account: &Account, password: &Credential) -> Result<usize> {
+    if account.incoming_protocol != Protocol::Imap {
+        return Ok(0);
+    }
+    let _one = UPLOADING.lock().await;
+    let (folder, dirty) = {
+        let st = lock(store)?;
+        let Some(f) = st.folder_by_special(account.id, "drafts")? else { return Ok(0) };
+        let d = st.dirty_drafts(account.id, &f.name)?;
+        (f, d)
+    };
+    if dirty.is_empty() {
+        return Ok(0);
+    }
+    let mut c = imap_session(account, password).await?;
+    let mut done = 0;
+    for m in dirty {
+        // As it is now: it may have been edited, sent or deleted meanwhile.
+        let (m, raw) = {
+            let st = lock(store)?;
+            match (st.message(m.id)?, st.raw(m.id)?) {
+                (Some(m), Some(raw)) if m.folder == folder.name => (m, raw),
+                _ => continue,
+            }
+        };
+        const FLAGS: &str = "\\Draft \\Seen";
+        let mut uid = match c.append(&folder.raw_name, FLAGS, &raw).await {
+            Ok(uid) => uid,
+            Err(Error::Server(_)) => {
+                // No such folder on the server yet ([TRYCREATE]).
+                let _ = c.create(&folder.raw_name).await;
+                c.append(&folder.raw_name, FLAGS, &raw).await?
+            }
+            Err(e) => return Err(e),
+        };
+        if uid.is_none() {
+            c.select(&folder.raw_name).await?;
+            uid = c.uid_search_message_id(&m.message_id).await?.into_iter().max();
+        }
+        // The new copy is safe: drop the one it replaces; or the new one,
+        // if the draft was sent or deleted while it was on its way.
+        let old = {
+            let st = lock(store)?;
+            match st.message(m.id)?.filter(|now| now.folder == folder.name) {
+                Some(now) => {
+                    st.draft_uploaded(&m, uid)?;
+                    now.uid.filter(|o| Some(*o) != uid)
+                }
+                None => uid,
+            }
+        };
+        if let Some(old) = old {
+            let op = PendingOp::Expunge { targets: vec![(folder.name.clone(), old)] };
+            if apply_on_server(&mut c, store, account.id, &op).await.is_err() {
+                queue(store, account.id, &op)?;
+            }
+        }
+        done += 1;
+    }
+    let _ = c.logout().await;
+    Ok(done)
 }
 
 /// Sends a built message, or keeps it in the Outbox when offline.
@@ -852,7 +1088,7 @@ pub async fn send_rsvp(store: &Mutex<Store>, account: &Account, password: &Crede
     let to = [Addr { name: String::new(), email: organizer.clone() }];
     let subject = format!("{word}: {}", ev.event.title);
     let text = format!("{} has {} this invitation.", if account.name.is_empty() { &account.email } else { &account.name }, word.to_lowercase());
-    let (_, bytes) = build_message(&Outgoing { from: &from, to: &to, cc: &[], subject: &subject, text: &text, in_reply_to: None, references: &[], calendar: Some(&ics) })?;
+    let (_, bytes) = build_message(&Outgoing { from: &from, to: &to, cc: &[], bcc: &[], subject: &subject, text: &text, in_reply_to: None, references: &[], calendar: Some(&ics), files: &[] })?;
     deliver(store, account, password, &[organizer], bytes).await
 }
 
@@ -1228,6 +1464,7 @@ mod tests {
             subject: "Hi".into(),
             body: "offline".into(),
             reply_to_message: None,
+            files: Vec::new(),
         };
         assert_eq!(send(&store, &account, &Credential::Password("pw".into()), &draft).await.unwrap(), SendResult::Queued);
         {
@@ -1240,6 +1477,176 @@ mod tests {
         // Still offline: flushing keeps it queued.
         assert_eq!(flush_outbox(&store, &account, &Credential::Password("pw".into())).await.unwrap(), 0);
         assert_eq!(store.lock().unwrap().outbox(account.id).unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use crate::net::{Endpoint, Security};
+
+    fn offline_account(store: &Mutex<Store>, protocol: Protocol) -> Account {
+        // Port 1 on localhost refuses connections: like being offline.
+        let ep = Endpoint { host: "127.0.0.1".into(), port: 1, security: Security::Tls, allow_insecure: false };
+        let mut a = Account {
+            id: 0,
+            name: "Me".into(),
+            email: "me@x.org".into(),
+            username: "me".into(),
+            incoming_protocol: protocol,
+            incoming: ep.clone(),
+            smtp: ep,
+            smtp_username: None,
+            signature: String::new(),
+            auth: Default::default(),
+        };
+        store.lock().unwrap().add_account(&mut a).unwrap();
+        a
+    }
+    fn draft(to: &str, subject: &str, body: &str) -> Draft {
+        Draft { to: to.into(), cc: String::new(), bcc: "Eva <eva@y.org>".into(), subject: subject.into(), body: body.into(), reply_to_message: None, files: Vec::new() }
+    }
+    fn pw() -> Credential {
+        Credential::Password("pw".into())
+    }
+
+    #[tokio::test]
+    async fn saved_over_itself_and_opened_as_typed() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let a = offline_account(&store, Protocol::Imap);
+        let id = save_draft(&store, &a, &draft("Zé <ze@y.org>, half-ty", "Olá", "line 1\n  two  \n"), None).unwrap();
+        let d = draft("Zé <ze@y.org>, \"Reis, Ana\" <ana@y.org>, bo", "Olá 2", "line 1\n  two  \n\nmore");
+        assert_eq!(save_draft(&store, &a, &d, Some(id)).unwrap(), id, "same draft, updated");
+        let msgs = store.lock().unwrap().messages_in_folder(a.id, "Drafts").unwrap();
+        assert_eq!(msgs.len(), 1);
+        assert_eq!((msgs[0].subject.as_str(), msgs[0].seen), ("Olá 2", true));
+        let raw = store.lock().unwrap().raw(id).unwrap().unwrap();
+        assert_eq!(parse_meta(&raw).to.len(), 2, "only the finished addresses are in the message");
+        assert_eq!(crate::message::bcc_of(&raw)[0].email, "eva@y.org", "Bcc remembered");
+        let open = load_draft(&store, &a, &pw(), id).await.unwrap();
+        assert!(!open.partial);
+        assert_eq!((open.draft.to, open.draft.body), (d.to.clone(), d.body.clone()), "exactly what was typed");
+        // The list says who it's for, not that it's from you.
+        let t = store.lock().unwrap().list_threads(a.id, "Drafts", None, 10, 0).unwrap();
+        assert_eq!(t[0].participants, ["Zé", "Reis, Ana"]);
+
+        // Sending it (offline: Outbox) and removing it leaves no draft; the
+        // copy sent never names Bcc.
+        let mut ok = d.clone();
+        ok.to = "ze@y.org".into();
+        assert_eq!(send(&store, &a, &pw(), &ok).await.unwrap(), SendResult::Queued);
+        remove_draft(&store, &a, &pw(), id).await.unwrap();
+        let msg = {
+            let st = store.lock().unwrap();
+            assert!(st.messages_in_folder(a.id, "Drafts").unwrap().is_empty());
+            let (_, msg, rcpts) = st.outbox(a.id).unwrap().remove(0);
+            assert!(rcpts.contains(&"eva@y.org".to_string()));
+            assert!(!String::from_utf8_lossy(&st.raw(msg).unwrap().unwrap()).contains("eva@y.org"));
+            msg
+        };
+        // Only drafts can be removed this way.
+        remove_draft(&store, &a, &pw(), msg).await.unwrap();
+        assert!(store.lock().unwrap().message(msg).unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn attachments_stay_with_the_draft_and_are_sent() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let a = offline_account(&store, Protocol::Imap);
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let f = attach_piece(&store, None, "olá.bin", "application/x-thing", &big[..9_000]).unwrap();
+        let f = attach_piece(&store, Some(f.id), "olá.bin", "application/x-thing", &big[9_000..]).unwrap();
+        assert_eq!(f.size, 20_000);
+        let g = attach_piece(&store, None, "run.exe", "", b"MZ").unwrap();
+        assert!(g.danger.is_some());
+        let mut d = Draft { files: vec![f.id, g.id], ..draft("ze@y.org", "Files", "here") };
+        let id = save_draft(&store, &a, &d, None).unwrap();
+        assert!(store.lock().unwrap().message(id).unwrap().unwrap().has_attachments);
+        d.files.pop(); // removed again
+        save_draft(&store, &a, &d, Some(id)).unwrap();
+        let o = load_draft(&store, &a, &pw(), id).await.unwrap();
+        assert_eq!((o.attachments.as_slice(), o.draft.files), ([f.clone()].as_slice(), vec![f.id]));
+        send(&store, &a, &pw(), &d).await.unwrap();
+        remove_draft(&store, &a, &pw(), id).await.unwrap();
+        {
+            let st = store.lock().unwrap();
+            let (_, msg, _) = st.outbox(a.id).unwrap().remove(0);
+            let raw = st.raw(msg).unwrap().unwrap();
+            assert_eq!(crate::message::all_attachments(&raw), [("olá.bin".to_string(), big)]);
+            assert!(st.draft_files(&[f.id]).unwrap().is_empty(), "not kept once sent");
+        }
+        let e = send(&store, &a, &pw(), &d).await.unwrap_err().to_string();
+        assert!(e.contains("missing"), "never sent without its attachment: {e}");
+    }
+
+    #[tokio::test]
+    async fn a_reply_draft_joins_its_conversation() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let a = offline_account(&store, Protocol::Imap);
+        let raw = b"Message-ID: <q@y.org>\r\nFrom: ze@y.org\r\nTo: me@x.org\r\nSubject: Q\r\nDate: Mon, 09 Nov 2026 09:30:00 +0000\r\n\r\n?".to_vec();
+        let q = store.lock().unwrap().insert_message(&crate::store::NewMessage {
+            account_id: a.id, folder: "INBOX".into(), uid: Some(1), pop_uidl: None, meta: parse_meta(&raw), seen: true, flagged: false, size: 1, raw: Some(raw),
+        }).unwrap();
+        let d = Draft { reply_to_message: Some(q), ..draft("ze@y.org", "RE: Q", "yes") };
+        let id = save_draft(&store, &a, &d, None).unwrap();
+        let key = store.lock().unwrap().message(q).unwrap().unwrap().thread_key;
+        let views = open_thread(&store, &a, &pw(), &key, &Default::default()).await.unwrap();
+        assert_eq!(views.iter().map(|v| (v.msg.id, v.draft)).collect::<Vec<_>>(), [(q, false), (id, true)]);
+        assert_eq!(load_draft(&store, &a, &pw(), id).await.unwrap().draft.reply_to_message, Some(q));
+    }
+
+    #[test]
+    fn unsent_changes_survive_the_server() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let a = offline_account(&store, Protocol::Imap);
+        let id = save_draft(&store, &a, &draft("", "", "only here"), None).unwrap();
+        let st = store.lock().unwrap();
+        st.retain_folders(a.id, &["INBOX".to_string()]).unwrap();
+        st.reset_folder(a.id, "Drafts", 9).unwrap();
+        assert!(st.message(id).unwrap().is_some(), "never uploaded: kept");
+        // Uploaded as 7: then it follows the server.
+        let m = st.message(id).unwrap().unwrap();
+        st.draft_uploaded(&m, Some(7)).unwrap();
+        assert!(st.dirty_drafts(a.id, "Drafts").unwrap().is_empty());
+        let known = HashSet::from([7]);
+        assert_eq!(st.retain_drafts(a.id, "Drafts", &known, &HashSet::new(), 7).unwrap(), 0, "newer than what was looked at");
+        assert_eq!(st.retain_drafts(a.id, "Drafts", &known, &HashSet::new(), 8).unwrap(), 1, "sent on another device");
+        assert!(st.message(id).unwrap().is_none());
+        // Edited here while it went away there: kept, as a new draft.
+        drop(st);
+        let id = save_draft(&store, &a, &draft("", "", "v1"), None).unwrap();
+        let v1 = store.lock().unwrap().message(id).unwrap().unwrap();
+        save_draft(&store, &a, &draft("", "", "v2"), Some(id)).unwrap();
+        let st = store.lock().unwrap();
+        st.draft_uploaded(&v1, Some(8)).unwrap();
+        assert_eq!(st.dirty_drafts(a.id, "Drafts").unwrap().len(), 1, "v2 still has to go up");
+        st.retain_drafts(a.id, "Drafts", &HashSet::from([8]), &HashSet::new(), 9).unwrap();
+        assert_eq!(st.message(id).unwrap().unwrap().uid, None);
+    }
+
+    #[tokio::test]
+    async fn drafts_from_other_apps() {
+        let store = Mutex::new(Store::open_in_memory().unwrap());
+        let a = offline_account(&store, Protocol::Imap);
+        store.lock().unwrap().upsert_folder(a.id, "Drafts", "Drafts", None, Some("drafts")).unwrap();
+        let add = |uid, extra: &str, body: &str| {
+            let raw = format!("Message-ID: <{uid}@y>\r\nFrom: me@x.org\r\nTo: \"Reis, Ana\" <ana@y.org>\r\nSubject: S\r\n{extra}\r\n{body}").into_bytes();
+            store.lock().unwrap().insert_message(&crate::store::NewMessage {
+                account_id: a.id, folder: "Drafts".into(), uid: Some(uid), pop_uidl: None, meta: parse_meta(&raw), seen: true, flagged: false, size: 1, raw: Some(raw),
+            }).unwrap()
+        };
+        let plain = add(1, "", "one\r\ntwo");
+        let o = load_draft(&store, &a, &pw(), plain).await.unwrap();
+        assert_eq!((o.draft.to.as_str(), o.draft.body.as_str(), o.partial), ("\"Reis, Ana\" <ana@y.org>", "one\ntwo", false));
+        let mixed = add(3, "Content-Type: multipart/mixed; boundary=b\r\n", "--b\r\nContent-Type: text/plain\r\n\r\nsee file\r\n--b\r\nContent-Type: text/csv\r\nContent-Disposition: attachment; filename=\"a.csv\"\r\n\r\n1,2\r\n--b--\r\n");
+        let o = load_draft(&store, &a, &pw(), mixed).await.unwrap();
+        assert_eq!((o.partial, o.attachments.len(), o.attachments[0].name.as_str(), o.attachments[0].mime.as_str()), (false, 1, "a.csv", "text/csv"));
+        assert_eq!(save_draft(&store, &a, &o.draft, Some(mixed)).unwrap(), mixed);
+        let raw = store.lock().unwrap().raw(mixed).unwrap().unwrap();
+        assert_eq!(crate::message::all_attachments(&raw), [("a.csv".to_string(), b"1,2".to_vec())], "kept when edited here");
+        let html = add(2, "Content-Type: text/html\r\n", "<p>Hi <b>you</b></p>");
+        let o = load_draft(&store, &a, &pw(), html).await.unwrap();
+        assert!(o.partial && o.draft.body.contains("Hi"), "{o:?}");
     }
 }
 

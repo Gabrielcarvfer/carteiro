@@ -317,14 +317,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
             None => "UID SEARCH ALL".to_string(),
         };
         let r = self.command_ok(&cmd).await?;
-        let mut out = Vec::new();
-        for item in &r.untagged {
-            let s = String::from_utf8_lossy(item);
-            if let Some(rest) = s.strip_prefix("SEARCH").or_else(|| s.strip_prefix("search")) {
-                out.extend(rest.split_whitespace().filter_map(|n| n.parse::<u32>().ok()));
-            }
-        }
-        Ok(out)
+        Ok(search_uids(&r.untagged))
     }
 
     pub async fn uid_fetch(&mut self, uid_set: &str, items: &str) -> Result<Vec<Fetched>> {
@@ -377,13 +370,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> ImapClient<S> {
         self.command_ok(&format!("CREATE {}", quote(raw_name)?)).await.map(|_| ())
     }
 
-    pub async fn append(&mut self, raw_folder: &str, flags: &str, msg: &[u8]) -> Result<()> {
+    /// UIDs in the selected folder of the message with this Message-ID.
+    pub async fn uid_search_message_id(&mut self, message_id: &str) -> Result<Vec<u32>> {
+        let r = self.command_ok(&format!("UID SEARCH HEADER Message-ID {}", quote(message_id)?)).await?;
+        Ok(search_uids(&r.untagged))
+    }
+
+    /// Adds a message to a folder. Returns its UID when the server says
+    /// (UIDPLUS).
+    pub async fn append(&mut self, raw_folder: &str, flags: &str, msg: &[u8]) -> Result<Option<u32>> {
         let cmd = format!("APPEND {} ({flags}) {{{}}}", quote(raw_folder)?, msg.len());
         let r = self.command_inner(cmd.as_bytes(), Some(msg)).await?;
         if r.status != "OK" {
             return Err(Error::Server(format!("{} {}", r.status, r.text)));
         }
-        Ok(())
+        Ok(appended_uid(&r.text))
     }
 
     pub async fn logout(mut self) -> Result<()> {
@@ -413,6 +414,24 @@ fn resp_code_value(upper: &str, key: &str) -> Option<u32> {
     let start = upper.find(&needle)? + needle.len();
     let end = upper[start..].find(']')? + start;
     upper[start..end].trim().parse().ok()
+}
+
+fn search_uids(untagged: &[Vec<u8>]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for item in untagged {
+        let s = String::from_utf8_lossy(item);
+        if let Some(rest) = s.strip_prefix("SEARCH").or_else(|| s.strip_prefix("search")) {
+            out.extend(rest.split_whitespace().filter_map(|n| n.parse::<u32>().ok()));
+        }
+    }
+    out
+}
+
+/// The UID in "[APPENDUID <uidvalidity> <uid>] ..." (RFC 4315).
+fn appended_uid(text: &str) -> Option<u32> {
+    let up = text.to_ascii_uppercase();
+    let rest = &up[up.find("[APPENDUID ")? + "[APPENDUID ".len()..];
+    rest[..rest.find(']')?].split_whitespace().nth(1)?.parse().ok()
 }
 
 fn check_uid_set(s: &str) -> Result<()> {
@@ -528,12 +547,15 @@ mod tests {
             vec![
                 ("", b"* OK hi\r\n"),
                 ("A0001 APPEND \"Sent\" (\\Seen) {5}", b"+ go\r\n"),
-                ("hello", b"A0001 OK appended\r\n"),
+                ("hello", b"A0001 OK [APPENDUID 42 17] appended\r\n"),
+                ("A0002 UID SEARCH HEADER Message-ID \"x@y\"", b"* SEARCH 3 17\r\nA0002 OK\r\n"),
             ],
         ));
         let mut c = ImapClient::new(client);
         c.greeting().await.unwrap();
-        c.append("Sent", "\\Seen", b"hello").await.unwrap();
+        assert_eq!(c.append("Sent", "\\Seen", b"hello").await.unwrap(), Some(17));
+        assert_eq!(c.uid_search_message_id("x@y").await.unwrap(), [3, 17]);
+        assert_eq!(appended_uid("OK done"), None);
         srv.await.unwrap();
     }
 

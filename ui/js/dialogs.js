@@ -1,8 +1,9 @@
-// Compose window and modal dialogs: rules, account setup, settings.
+// Modal dialogs: rules, account setup, settings.
 
 import { api } from "./api.js";
 import { $, ask, html, on, put } from "./dom.js";
 import { bytes, folderLabel, icon } from "./format.js";
+import { closeCompose, composing } from "./compose.js";
 import { WEEK_START_KEY, refreshCalendar, weekStart } from "./calendar.js";
 import { S, SWIPE_ACTIONS, TEXT_SIZES, UNIFIED, accountById, loadAccounts, refreshFolders, refreshThreads, selectAccount, setTextSize, swipeActions, textSize, toast } from "./app.js";
 
@@ -19,88 +20,11 @@ const modal = (title, body, footer = "", closable = true) => html`
 on("click", "modal-close", closeModal);
 on("click", "modal-backdrop", (el, e) => e.target === el && closeModal());
 document.addEventListener("keydown", (e) => {
-  if (e.key !== "Escape") return;
-  if ($("#compose").childElementCount) put("#compose", "");
-  else if ($("#modal .icon-btn[data-click=modal-close]")) closeModal();
+  if (e.key !== "Escape" || e.defaultPrevented) return;
+  // Dialogs open over the compose window (choosing contacts).
+  if ($("#modal").childElementCount) { if ($("#modal .icon-btn[data-click=modal-close]")) closeModal(); }
+  else if (composing()) closeCompose();
 });
-
-// ---- compose -----------------------------------------------------------------
-
-let replyTo = null;
-let replyAccount = null;
-
-export function openCompose(init) {
-  replyTo = init.reply_to_message ?? null;
-  // The replied-to message lives in this account's store (threading headers).
-  replyAccount = init.reply_account_id ?? null;
-  const from = init.account_id ?? S.account?.id;
-  const showCc = !!init.cc;
-  put("#compose", html`
-    <div class="compose" role="dialog" aria-label="New message">
-      <header>
-        <button class="icon-btn" aria-label="Discard" data-click="compose-close">${icon("close")}</button>
-        <span class="title">${replyTo ? "Reply" : "New message"}</span>
-        <button class="btn primary" data-click="send">${icon("sent", 15)} Send</button>
-      </header>
-      <div class="fields">
-        ${S.accounts.length > 1 ? html`<label><span>From</span><select name="from">
-          ${S.accounts.map((a) => html`<option value="${a.id}" ${a.id === from ? "selected" : ""}>${a.name} &lt;${a.email}&gt;</option>`)}
-        </select></label>` : ""}
-        <label><span>To</span><input name="to" value="${init.to ?? ""}" autocomplete="off" list="addr-suggest" data-input="addr-suggest" />
-          ${showCc ? "" : html`<button class="linkish" data-click="show-cc">Cc/Bcc</button>`}</label>
-        <label class="cc" ${showCc ? "" : "hidden"}><span>Cc</span><input name="cc" value="${init.cc ?? ""}" autocomplete="off" list="addr-suggest" data-input="addr-suggest" /></label>
-        <label class="cc" ${showCc ? "" : "hidden"}><span>Bcc</span><input name="bcc" autocomplete="off" list="addr-suggest" data-input="addr-suggest" /></label>
-        <label><span>Subject</span><input name="subject" value="${init.subject ?? ""}" /></label>
-      </div>
-      <datalist id="addr-suggest"></datalist>
-      <textarea name="body" placeholder="Write your message">${init.body ?? ""}</textarea>
-      <div class="error" hidden></div>
-    </div>`);
-  const ta = $("#compose textarea");
-  if (replyTo) { ta.focus(); ta.setSelectionRange(0, 0); } else $("#compose [name=to]").focus();
-}
-
-on("click", "compose-close", () => put("#compose", ""));
-
-// Address fields hold a comma-separated list; suggestions complete the last
-// entry and keep the ones before it.
-let suggestSeq = 0;
-on("input", "addr-suggest", async (el) => {
-  const parts = el.value.split(",");
-  const last = parts.pop().trim();
-  const seq = ++suggestSeq;
-  const found = last.length < 2 || last.includes("@") && last.includes(".") ? [] : await api.suggestAddresses(last).catch(() => []);
-  if (seq !== suggestSeq) return;
-  const before = parts.map((p) => p.trim()).filter(Boolean).map((p) => p + ", ").join("");
-  put("#addr-suggest", html`${found.map(([name, email]) => html`<option value="${before}${name && name !== email ? `${name} <${email}>` : email}">`)}`);
-});
-on("click", "show-cc", (el) => { for (const l of document.querySelectorAll("#compose .cc")) l.hidden = false; el.remove(); });
-on("click", "send", send);
-document.addEventListener("keydown", (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && $("#compose").childElementCount) send();
-});
-
-async function send() {
-  const f = (n) => $(`#compose [name=${n}]`).value;
-  const btn = $("#compose [data-click=send]");
-  const err = $("#compose .error");
-  btn.disabled = true;
-  err.hidden = true;
-  try {
-    const fromEl = $("#compose [name=from]");
-    const acct = fromEl ? +fromEl.value : S.account.id;
-    // Threading headers come from the store of the account holding the parent.
-    const parent = replyTo != null && (replyAccount == null || replyAccount === acct) ? replyTo : null;
-    const result = await api.send(acct, { to: f("to"), cc: f("cc"), bcc: f("bcc"), subject: f("subject"), body: f("body"), reply_to_message: parent });
-    put("#compose", "");
-    toast(result === "queued" ? "You're offline: saved to Outbox, will send automatically" : "Sent");
-    refreshThreads();
-  } catch (e) {
-    err.textContent = String(e);
-    err.hidden = false;
-    btn.disabled = false;
-  }
-}
 
 // ---- rules ---------------------------------------------------------------------
 

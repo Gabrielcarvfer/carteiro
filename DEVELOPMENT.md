@@ -61,7 +61,8 @@ CARTEIRO_TEST_CA=$PWD/.testmail/ca.pem \
 CARTEIRO_CARDDAV_URL=http://127.0.0.1:5232/ \
   cargo test -p mail-core --test live_carddav -- --ignored  # a Radicale with alice/alice-pw
 cargo test -p carteiro --lib                           # app shell: backups, mail-check schedule, AppImage fonts
-node scripts/ui-test.mjs /path/to/chrome                 # interface, desktop and phone sizes (Node 22+)
+node scripts/ui-test.mjs /path/to/chrome                 # interface, desktop and phone sizes (Node 22+);
+                                                       # add desktop|phone and writing|others to run parts in parallel
 node scripts/screenshots.mjs /path/to/chrome             # README screenshots from the mock data (needs ImageMagick)
 cargo test -p carteiro -- --ignored engine_detects_eicar # real ClamAV (after fetch-clamav.sh)
 ```
@@ -117,6 +118,6 @@ gh secret set UPDATE_SIGNING_KEY < carteiro-update.pem
 ## Known gaps and next steps
 
 - IMAP IDLE (push), connection pooling, full-text search.
-- Drafts, rich-text compose, opening attachments directly (saving works).
+- Rich-text compose, opening attachments directly (saving works).
 - Editing repeating calendar events (shown, but edited in the web calendar for now).
 - Android: notifications while the app is closed, and Keystore-wrapped secrets.

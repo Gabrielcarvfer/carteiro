@@ -10,7 +10,7 @@ use mail_core::ops::{self, Draft, Flag, MessageView};
 use mail_core::presets::{self, Preset};
 use mail_core::rules::Rule;
 use mail_core::scan::ScannerConfig;
-use mail_core::store::{ContactThread, FolderInfo, Store, ThreadSummary};
+use mail_core::store::{DraftFile, ContactThread, FolderInfo, Store, ThreadSummary};
 use mail_core::sync::{self, SyncReport};
 use mail_core::calendar;
 use mail_core::ical::Event;
@@ -359,10 +359,79 @@ async fn delete_messages(state: State<'_, AppState>, account_id: i64, ids: Vec<i
 }
 
 #[tauri::command]
-async fn send_message(state: State<'_, AppState>, account_id: i64, draft: Draft) -> Res<ops::SendResult> {
+async fn send_message(app: AppHandle, state: State<'_, AppState>, account_id: i64, draft: Draft, draft_id: Option<i64>) -> Res<ops::SendResult> {
     let s = state.inner();
     let (acct, pw) = credential(s, account_id).await?;
-    ops::send(&s.store, &acct, &pw, &draft).await.map_err(err)
+    let sent = ops::send(&s.store, &acct, &pw, &draft).await.map_err(err)?;
+    if let Some(id) = draft_id {
+        drop_draft(&app, id);
+    }
+    Ok(sent)
+}
+
+/// Removes a draft that was sent or replaced, in the background.
+fn drop_draft(app: &AppHandle, id: i64) {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let s = app.state::<AppState>();
+        let account = lock(&s).ok().and_then(|st| st.message(id).ok().flatten()).map(|m| m.account_id);
+        let Some(account) = account else { return };
+        if let Ok((acct, pw)) = credential(&s, account).await {
+            let _ = ops::remove_draft(&s.store, &acct, &pw, id).await;
+            let _ = app.emit("drafts-changed", ());
+        }
+    });
+}
+
+/// Saves a draft on this device (over draft `id`, if given) and returns its
+/// id; with `upload`, the server's Drafts folder gets it too, in the
+/// background (if that fails, at the next sync).
+#[tauri::command]
+async fn save_draft(app: AppHandle, state: State<'_, AppState>, account_id: i64, draft: Draft, id: Option<i64>, upload: bool) -> Res<i64> {
+    let s = state.inner();
+    let acct = lock(s)?.get_account(account_id).map_err(err)?.ok_or("account not found")?;
+    let saved = ops::save_draft(&s.store, &acct, &draft, id).map_err(err)?;
+    // Written from another account now: the old one's copy goes.
+    if let Some(old) = id.filter(|old| *old != saved) {
+        drop_draft(&app, old);
+    }
+    if upload {
+        tauri::async_runtime::spawn(async move {
+            let s = app.state::<AppState>();
+            if let Ok((acct, pw)) = credential(&s, account_id).await {
+                let _ = ops::flush_drafts(&s.store, &acct, &pw).await;
+            }
+        });
+    }
+    Ok(saved)
+}
+
+/// A piece (base64) of a file being attached; `id` is empty for the first.
+#[tauri::command]
+async fn attach_piece(state: State<'_, AppState>, id: Option<i64>, name: String, mime: String, data: String) -> Res<DraftFile> {
+    let bytes = mail_core::b64::decode(&data).ok_or("damaged upload")?;
+    ops::attach_piece(&state.store, id, &name, &mime, &bytes).map_err(err)
+}
+
+/// Attaches a file from a message being forwarded, once ClamAV has checked it.
+#[tauri::command]
+async fn attach_from_message(app: AppHandle, state: State<'_, AppState>, message_id: i64, index: usize) -> Res<DraftFile> {
+    let s = state.inner();
+    scanner_on_demand(&app, s).await;
+    ops::attach_from_message(&s.store, message_id, index, &scanner(s)).await.map_err(err)
+}
+
+#[tauri::command]
+async fn load_draft(state: State<'_, AppState>, account_id: i64, id: i64) -> Res<ops::OpenDraft> {
+    let s = state.inner();
+    // On this device already: no need to sign in (works offline).
+    let here = read(s)?.message(id).map_err(err)?.is_some_and(|m| m.has_raw);
+    let (acct, pw) = if here {
+        (read(s)?.get_account(account_id).map_err(err)?.ok_or("account not found")?, Credential::Password(String::new()))
+    } else {
+        credential(s, account_id).await?
+    };
+    ops::load_draft(&s.store, &acct, &pw, id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -1261,7 +1330,7 @@ async fn remove_contact_source(state: State<'_, AppState>, id: i64) -> Res<()> {
 
 #[tauri::command]
 async fn suggest_addresses(state: State<'_, AppState>, prefix: String) -> Res<Vec<(String, String)>> {
-    lock(&state)?.suggest_addresses(&prefix, 8).map_err(err)
+    read(&state)?.suggest_addresses(&prefix, 8).map_err(err)
 }
 
 // ---- calendar -------------------------------------------------------------------------
@@ -1981,6 +2050,10 @@ pub fn run() {
             remove_contact_source,
             sync_contacts,
             suggest_addresses,
+            save_draft,
+            load_draft,
+            attach_piece,
+            attach_from_message,
             search_events,
             set_calendar_visible,
             sync_calendars,

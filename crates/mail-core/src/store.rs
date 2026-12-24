@@ -143,6 +143,25 @@ CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_error TEXT
 );
+-- Drafts written here: what was typed, exactly (half-typed addresses too;
+-- the message in the Drafts folder only has the valid ones). `dirty`: the
+-- server doesn't have this version yet; the message's uid, if any, is then
+-- the older copy to replace.
+CREATE TABLE IF NOT EXISTS drafts (
+    msg INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+    data TEXT NOT NULL,
+    dirty INTEGER NOT NULL DEFAULT 1
+);
+-- Files attached to drafts. `draft` is empty until the draft is saved.
+CREATE TABLE IF NOT EXISTS draft_files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    draft INTEGER REFERENCES messages(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL,
+    at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_draft_files ON draft_files(draft);
 -- Calendars: a source (local, CalDAV server, Google or Microsoft login) has
 -- calendars, which have events (recurrences stored as expanded instances).
 CREATE TABLE IF NOT EXISTS cal_sources (
@@ -329,6 +348,17 @@ pub struct StoredEvent {
     pub rsvp: String,
 }
 
+/// A file attached to a draft.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DraftFile {
+    pub id: i64,
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+    /// Why mail programs may refuse this type (see `safety`), if they may.
+    pub danger: Option<String>,
+}
+
 pub struct NewMessage {
     pub account_id: i64,
     pub folder: String,
@@ -399,6 +429,32 @@ fn attachment_types(raw: &[u8]) -> String {
     types.sort();
     types.dedup();
     if types.is_empty() { String::new() } else { format!(" {} ", types.join(" ")) }
+}
+
+/// Lowercase without the accents of Latin letters, for finding people.
+fn fold(s: &str) -> String {
+    s.chars()
+        .flat_map(char::to_lowercase)
+        .filter(|c| !('\u{300}'..='\u{36f}').contains(c)) // combining accents
+        .map(|c| match c {
+            'à'..='å' | 'ā' | 'ă' | 'ą' => 'a',
+            'ç' | 'ć' | 'č' => 'c',
+            'ď' | 'đ' => 'd',
+            'è'..='ë' | 'ē' | 'ė' | 'ę' | 'ě' => 'e',
+            'ğ' => 'g',
+            'ì'..='ï' | 'ī' | 'į' | 'ı' => 'i',
+            'ł' => 'l',
+            'ñ' | 'ń' | 'ň' => 'n',
+            'ò'..='ö' | 'ø' | 'ō' | 'ő' => 'o',
+            'ř' => 'r',
+            'ś' | 'ş' | 'š' | 'ș' => 's',
+            'ţ' | 'ť' | 'ț' => 't',
+            'ù'..='ü' | 'ū' | 'ů' | 'ű' => 'u',
+            'ý' | 'ÿ' => 'y',
+            'ź' | 'ż' | 'ž' => 'z',
+            c => c,
+        })
+        .collect()
 }
 
 /// Contacts you can change here: your own and the ones collected from mail.
@@ -474,6 +530,8 @@ impl Store {
         if conn.prepare("SELECT rsvp FROM events LIMIT 0").is_err() {
             conn.execute_batch("ALTER TABLE events ADD COLUMN rsvp TEXT NOT NULL DEFAULT ''")?;
         }
+        // Files picked for a message that was then never saved.
+        conn.execute("DELETE FROM draft_files WHERE draft IS NULL AND at < unixepoch() - 86400", [])?;
         let store = Self { conn };
         // One-time clean-ups (each scans the database, so not on every start).
         if store.get_secret("cleanup_version")?.as_deref() != Some("1") {
@@ -554,14 +612,20 @@ impl Store {
 
     /// Drops folders (and their cached mail) that no longer exist on the server.
     pub fn retain_folders(&self, account_id: i64, keep: &[String]) -> Result<()> {
-        // Local-only folders (the Outbox) are never on the server.
+        // Local-only folders (the Outbox) are never on the server, nor is a
+        // Drafts folder made here until its first draft is uploaded.
         let existing: Vec<String> = self
             .list_folders(account_id)?
             .into_iter()
             .filter(|f| f.special.as_deref() != Some("outbox"))
             .map(|f| f.name)
             .collect();
-        for name in existing.iter().filter(|n| !keep.contains(n)) {
+        let unsent: HashSet<String> = self
+            .conn
+            .prepare("SELECT DISTINCT m.folder FROM drafts d JOIN messages m ON m.id = d.msg WHERE m.account_id = ?1 AND d.dirty = 1")?
+            .query_map([account_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for name in existing.iter().filter(|n| !keep.contains(n) && !unsent.contains(*n)) {
             self.conn.execute("DELETE FROM messages WHERE account_id = ?1 AND folder = ?2", params![account_id, name])?;
             self.conn.execute("DELETE FROM folders WHERE account_id = ?1 AND name = ?2", params![account_id, name])?;
         }
@@ -611,9 +675,14 @@ impl Store {
             .unwrap_or((0, 0)))
     }
 
-    /// UIDVALIDITY changed: every cached UID is meaningless now.
+    /// UIDVALIDITY changed: every cached UID is meaningless now. Drafts the
+    /// server doesn't have yet stay.
     pub fn reset_folder(&self, account_id: i64, name: &str, uidvalidity: u32) -> Result<()> {
-        self.conn.execute("DELETE FROM messages WHERE account_id = ?1 AND folder = ?2", params![account_id, name])?;
+        self.conn.execute(
+            "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2 AND id NOT IN (SELECT msg FROM drafts WHERE dirty = 1)",
+            params![account_id, name],
+        )?;
+        self.conn.execute("UPDATE messages SET uid = NULL WHERE account_id = ?1 AND folder = ?2", params![account_id, name])?;
         self.conn.execute(
             "UPDATE folders SET uidvalidity = ?3, last_uid = 0 WHERE account_id = ?1 AND name = ?2",
             params![account_id, name, uidvalidity],
@@ -854,18 +923,20 @@ impl Store {
 
         // Every shown conversation's messages in one query per 500 (not one
         // query per conversation), newest first.
-        type Member = (i64, String, String, String, String);
+        // Drafts are all from you: they show who they're for.
+        let drafts = self.folder_by_special(account_id, "drafts")?.is_some_and(|f| f.name == folder);
+        type Member = (i64, String, String, String, String, String);
         let mut by_key: HashMap<String, Vec<Member>> = HashMap::new();
         for chunk in groups.chunks(500) {
             let marks = (0..chunk.len()).map(|i| format!("?{}", i + 3)).collect::<Vec<_>>().join(",");
             let mut args: Vec<rusqlite::types::Value> = vec![account_id.into(), folder.to_string().into()];
             args.extend(chunk.iter().map(|g| rusqlite::types::Value::from(g.0.clone())));
             let mut st = self.conn.prepare(&format!(
-                "SELECT thread_key, id, subject, from_name, from_email, snippet FROM messages
+                "SELECT thread_key, id, subject, from_name, from_email, snippet, recipients FROM messages
                  WHERE account_id = ?1 AND folder = ?2 AND thread_key IN ({marks}) ORDER BY date DESC"
             ))?;
             let rows = st.query_map(rusqlite::params_from_iter(args.iter()), |r| {
-                Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?)))
+                Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?, r.get::<_, String>(6)?)))
             })?;
             for row in rows {
                 let (key, m) = row?;
@@ -877,10 +948,18 @@ impl Store {
             let rows = by_key.remove(&key).unwrap_or_default();
             let Some(latest) = rows.first() else { continue };
             let mut participants: Vec<String> = Vec::new();
-            for (_, _, name, email, _) in &rows {
-                let p = if name.is_empty() { email.clone() } else { name.clone() };
-                if !participants.contains(&p) {
-                    participants.push(p);
+            for (_, _, name, email, _, recipients) in &rows {
+                let people = if drafts {
+                    let r: Recipients = serde_json::from_str(recipients).unwrap_or_default();
+                    r.to.into_iter().chain(r.cc).collect()
+                } else {
+                    vec![Addr { name: name.clone(), email: email.clone() }]
+                };
+                for p in people {
+                    let p = p.display().to_string();
+                    if !participants.contains(&p) {
+                        participants.push(p);
+                    }
                 }
             }
             // The oldest message carries the original subject.
@@ -1210,20 +1289,49 @@ impl Store {
         Ok(added)
     }
 
-    /// "Name <email>" suggestions for addresses starting with `prefix`
-    /// (in the name or the address), for compose.
+    /// (name, email) suggestions for the address fields: people for whom
+    /// every word typed starts a word of their name or a part of their
+    /// address, whatever the accents ("joao" finds João). The ones you write
+    /// to most come first; with nothing typed, only those.
     pub fn suggest_addresses(&self, prefix: &str, limit: usize) -> Result<Vec<(String, String)>> {
-        let p = prefix.trim().to_lowercase();
-        if p.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        for c in self.list_contacts(&p, 200)? {
+        let typed = fold(prefix);
+        let words: Vec<&str> = typed.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '<' | '>')).filter(|w| !w.is_empty()).collect();
+        let written = self.times_written_to()?;
+        let mut seen = HashSet::new();
+        let mut found: Vec<(u32, String, String)> = Vec::new();
+        for c in self.list_contacts("", u32::MAX)? {
+            let name = fold(&c.contact.name);
             for e in &c.contact.emails {
-                let starts = e.starts_with(&p) || c.contact.name.to_lowercase().split_whitespace().any(|w| w.starts_with(&p));
-                if starts && out.len() < limit {
-                    out.push((c.contact.name.clone(), e.clone()));
+                let times = written.get(&e.to_lowercase()).copied().unwrap_or(0);
+                let email = fold(e);
+                let starts = |w: &str| {
+                    email.starts_with(w)
+                        || email.split(['@', '.', '-', '_', '+']).any(|p| p.starts_with(w))
+                        || name.split(|c: char| !c.is_alphanumeric()).any(|p| p.starts_with(w))
+                        || name.split_whitespace().any(|p| p.starts_with(w))
+                };
+                let ok = if words.is_empty() { times > 0 } else { words.iter().all(|w| starts(w)) };
+                if ok && seen.insert(email.clone()) {
+                    found.push((times, c.contact.name.clone(), e.clone()));
                 }
+            }
+        }
+        found.sort_by_key(|f| std::cmp::Reverse(f.0)); // stable: by name within
+        found.truncate(limit);
+        Ok(found.into_iter().map(|(_, n, e)| (n, e)).collect())
+    }
+
+    /// How many of your latest sent messages went to each address.
+    fn times_written_to(&self) -> Result<HashMap<String, u32>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT m.recipients FROM messages m JOIN folders f ON f.account_id = m.account_id AND f.name = m.folder
+             WHERE f.special = 'sent' ORDER BY m.date DESC LIMIT 1000",
+        )?;
+        let mut out = HashMap::new();
+        for r in st.query_map([], |r| r.get::<_, String>(0))? {
+            let r: Recipients = serde_json::from_str(&r?).unwrap_or_default();
+            for a in r.to.into_iter().chain(r.cc) {
+                *out.entry(a.email.to_lowercase()).or_insert(0) += 1;
             }
         }
         Ok(out)
@@ -1473,12 +1581,12 @@ impl Store {
     }
 
     /// Frees cached bodies older than `before` (headers stay, bodies download
-    /// again when opened). Never touches the Outbox. Returns how many.
+    /// again when opened). Never touches the Outbox or drafts. Returns how many.
     pub fn clear_bodies_before(&self, account_id: i64, before: i64) -> Result<usize> {
-        let sel = "SELECT id FROM messages WHERE account_id = ?1 AND date < ?2 AND raw IS NOT NULL AND uid IS NOT NULL";
+        let sel = "SELECT id FROM messages WHERE account_id = ?1 AND date < ?2 AND raw IS NOT NULL AND uid IS NOT NULL AND id NOT IN (SELECT msg FROM drafts)";
         self.conn.execute(&format!("DELETE FROM msg_blobs WHERE msg IN ({sel})"), params![account_id, before])?;
         let n = self.conn.execute(
-            "UPDATE messages SET raw = NULL WHERE account_id = ?1 AND date < ?2 AND raw IS NOT NULL AND uid IS NOT NULL",
+            "UPDATE messages SET raw = NULL WHERE account_id = ?1 AND date < ?2 AND raw IS NOT NULL AND uid IS NOT NULL AND id NOT IN (SELECT msg FROM drafts)",
             params![account_id, before],
         )?;
         self.gc_blobs()?;
@@ -1489,6 +1597,178 @@ impl Store {
         let mut st = self.conn.prepare("SELECT pop_uidl FROM messages WHERE account_id = ?1 AND pop_uidl IS NOT NULL")?;
         let rows = st.query_map([account_id], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<HashSet<_>>>()?;
         Ok(rows)
+    }
+
+    // ---- drafts ---------------------------------------------------------
+
+    /// Stores a draft: over `id` (which keeps its place, conversation and the
+    /// uid of the server's older copy), or as a new message in `folder`.
+    /// `data` is what was typed, as JSON.
+    /// `files` are its attachments (`add_draft_file`); others it had go.
+    pub fn put_draft(&self, id: Option<i64>, account_id: i64, folder: &str, data: &str, files: &[i64], raw: &[u8]) -> Result<i64> {
+        let meta = crate::message::parse_meta(raw);
+        let tx = self.conn.unchecked_transaction()?;
+        let id = match id {
+            Some(id) => {
+                tx.execute(
+                    "UPDATE messages SET message_id = ?2, norm_subject = ?3, subject = ?4, from_name = ?5, from_email = ?6,
+                        recipients = ?7, date = ?8, size = ?9, snippet = ?10, seen = 1, has_attachments = ?11 WHERE id = ?1",
+                    params![
+                        id,
+                        meta.message_id,
+                        normalize_subject(&meta.subject),
+                        meta.subject,
+                        meta.from.name,
+                        meta.from.email,
+                        serde_json::to_string(&RecipientsRef { to: &meta.to, cc: &meta.cc })?,
+                        meta.date,
+                        raw.len() as i64,
+                        meta.snippet,
+                        meta.has_attachments,
+                    ],
+                )?;
+                self.store_raw(id, raw)?;
+                // Its text is checked and indexed again.
+                tx.execute("DELETE FROM msg_text WHERE msg = ?1", [id])?;
+                id
+            }
+            None => {
+                let recipients = serde_json::to_string(&RecipientsRef { to: &meta.to, cc: &meta.cc })?;
+                let key = self.resolve_thread_key(account_id, &meta)?;
+                tx.execute(
+                    "INSERT INTO messages (account_id, folder, message_id, thread_key, norm_subject, subject, from_name, from_email,
+                        recipients, date, seen, size, snippet, has_attachments) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1, ?11, ?12, ?13)",
+                    params![
+                        account_id,
+                        folder,
+                        meta.message_id,
+                        key,
+                        normalize_subject(&meta.subject),
+                        meta.subject,
+                        meta.from.name,
+                        meta.from.email,
+                        recipients,
+                        meta.date,
+                        raw.len() as i64,
+                        meta.snippet,
+                        meta.has_attachments,
+                    ],
+                )?;
+                let id = tx.last_insert_rowid();
+                let refs: HashSet<&String> = meta.references.iter().chain(&meta.in_reply_to).collect();
+                for r in refs {
+                    tx.execute("INSERT INTO msg_refs (msg, ref_id) VALUES (?1, ?2)", params![id, r])?;
+                }
+                self.store_raw(id, raw)?;
+                id
+            }
+        };
+        tx.execute(
+            "INSERT INTO drafts (msg, data, dirty) VALUES (?1, ?2, 1) ON CONFLICT(msg) DO UPDATE SET data = excluded.data, dirty = 1",
+            params![id, data],
+        )?;
+        tx.execute("UPDATE draft_files SET draft = NULL WHERE draft = ?1", [id])?;
+        for f in files {
+            tx.execute("UPDATE draft_files SET draft = ?1 WHERE id = ?2", params![id, f])?;
+        }
+        // (kept a day, see `init`: a send that failed may still want them)
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Adds a file for a draft, or with `id` the next piece of one.
+    pub fn add_draft_file(&self, id: Option<i64>, name: &str, mime: &str, data: &[u8]) -> Result<i64> {
+        if let Some(id) = id {
+            // (|| makes text of two blobs)
+            if self.conn.execute("UPDATE draft_files SET data = CAST(data || ?2 AS BLOB) WHERE id = ?1", params![id, data])? == 0 {
+                return Err(Error::Other("The attachment isn't here any more: add it again".into()));
+            }
+            return Ok(id);
+        }
+        self.conn.execute("INSERT INTO draft_files (name, mime, data, at) VALUES (?1, ?2, ?3, unixepoch())", params![name, mime, data])?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    /// The attachments with these ids, in that order (missing ones left out).
+    pub fn draft_files(&self, ids: &[i64]) -> Result<Vec<DraftFile>> {
+        let mut st = self.conn.prepare_cached("SELECT id, name, mime, LENGTH(data) FROM draft_files WHERE id = ?1")?;
+        let mut out = Vec::new();
+        for id in ids {
+            let f = st.query_row([id], |r| {
+                let name: String = r.get(1)?;
+                Ok(DraftFile { id: r.get(0)?, danger: crate::safety::attachment_risk(&name), name, mime: r.get(2)?, size: r.get::<_, i64>(3)? as u64 })
+            });
+            out.extend(f.optional()?);
+        }
+        Ok(out)
+    }
+
+    /// The same, with their contents, for writing the message.
+    pub fn draft_files_data(&self, ids: &[i64]) -> Result<Vec<crate::message::OutgoingFile>> {
+        let mut st = self.conn.prepare_cached("SELECT name, mime, data FROM draft_files WHERE id = ?1")?;
+        let mut out = Vec::new();
+        for id in ids {
+            out.extend(st.query_row([id], |r| Ok(crate::message::OutgoingFile { name: r.get(0)?, mime: r.get(1)?, data: r.get(2)? })).optional()?);
+        }
+        Ok(out)
+    }
+
+    /// What was typed in a draft written here, as JSON.
+    pub fn draft_data(&self, id: i64) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT data FROM drafts WHERE msg = ?1", [id], |r| r.get(0)).optional()?)
+    }
+
+    /// Drafts in `folder` whose latest version isn't on the server.
+    pub fn dirty_drafts(&self, account_id: i64, folder: &str) -> Result<Vec<StoredMessage>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {MSG_COLS} FROM messages WHERE account_id = ?1 AND folder = ?2 AND id IN (SELECT msg FROM drafts WHERE dirty = 1) ORDER BY id"
+        ))?;
+        let rows = st.query_map(params![account_id, folder], row_to_msg)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The server now holds version `message_id` of a draft, as `uid`. It
+    /// stays marked for upload if it was edited meanwhile.
+    pub fn draft_uploaded(&self, m: &StoredMessage, uid: Option<u32>) -> Result<()> {
+        if let Some(uid) = uid {
+            // A sync running meanwhile may have listed it as a new message.
+            self.conn.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2 AND uid = ?3 AND id <> ?4",
+                params![m.account_id, m.folder, uid, m.id],
+            )?;
+        }
+        self.conn.execute("UPDATE messages SET uid = ?1 WHERE id = ?2", params![uid, m.id])?;
+        self.conn.execute(
+            "UPDATE drafts SET dirty = 0 WHERE msg = ?1 AND EXISTS (SELECT 1 FROM messages WHERE id = ?1 AND message_id = ?2)",
+            params![m.id, m.message_id],
+        )?;
+        Ok(())
+    }
+
+    /// Drafts that are gone from the server (sent or deleted on another
+    /// device) go here too; ones with changes the server never got stay.
+    /// `below`: only UIDs older than this were looked for.
+    pub fn retain_drafts(&self, account_id: i64, folder: &str, known: &HashSet<u32>, on_server: &HashSet<u32>, below: u32) -> Result<usize> {
+        let mut gone = 0;
+        for uid in known.iter().filter(|u| **u < below && !on_server.contains(u)) {
+            gone += self.conn.execute(
+                "DELETE FROM messages WHERE account_id = ?1 AND folder = ?2 AND uid = ?3 AND id NOT IN (SELECT msg FROM drafts WHERE dirty = 1)",
+                params![account_id, folder, uid],
+            )?;
+            self.conn.execute("UPDATE messages SET uid = NULL WHERE account_id = ?1 AND folder = ?2 AND uid = ?3", params![account_id, folder, uid])?;
+        }
+        if gone > 0 {
+            self.gc_blobs()?;
+        }
+        Ok(gone)
+    }
+
+    /// A message by its Message-ID, for finding what a draft answers.
+    pub fn message_by_message_id(&self, account_id: i64, message_id: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row("SELECT id FROM messages WHERE account_id = ?1 AND message_id = ?2 ORDER BY id LIMIT 1", params![account_id, message_id], |r| r.get(0))
+            .optional()?)
     }
 
     // ---- outbox ---------------------------------------------------------
@@ -2549,6 +2829,28 @@ mod tests {
         assert_eq!(s.suggest_addresses("silva", 5).unwrap().len(), 1, "by name too");
         s.remove_contact_source(src).unwrap();
         assert_eq!(names(&s, ""), ["Ana Souza", "Bob Silva"]);
+    }
+
+    #[test]
+    fn suggestions_by_any_word_without_accents_most_written_first() {
+        use crate::message::Addr;
+        let (s, a) = store_with_account();
+        s.upsert_folder(a, "Sent", "Sent", None, Some("sent")).unwrap();
+        for (n, e) in [("Ana Alves", "ana@example.org"), ("João Souza", "js@corp.example"), ("Ana Souza", "souza.a@example.org")] {
+            s.save_contact(None, &crate::contacts::Contact { name: n.into(), emails: vec![e.into()], ..Default::default() }).unwrap();
+        }
+        let names = |q: &str| s.suggest_addresses(q, 8).unwrap().into_iter().map(|x| x.0).collect::<Vec<_>>();
+        assert_eq!(names("joao"), ["João Souza"]);
+        assert_eq!(names("Souza, An"), ["Ana Souza"], "every word, in any order");
+        assert_eq!(names("corp"), ["João Souza"], "by domain");
+        assert_eq!(names("ana"), ["Ana Alves", "Ana Souza"]);
+        assert!(names("lves").is_empty(), "only from the start of a word");
+        assert!(names("").is_empty(), "nobody written to yet");
+        let mut m = meta("s1", &[], "Hi", 100);
+        m.to = vec![Addr { name: String::new(), email: "Souza.A@example.org".into() }];
+        s.insert_message(&NewMessage { account_id: a, folder: "Sent".into(), uid: Some(1), pop_uidl: None, meta: m, seen: true, flagged: false, size: 1, raw: None }).unwrap();
+        assert_eq!(names("ana"), ["Ana Souza", "Ana Alves"], "the one you write to comes first");
+        assert_eq!(names(""), ["Ana Souza"]);
     }
 
     #[test]

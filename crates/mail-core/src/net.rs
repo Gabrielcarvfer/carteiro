@@ -210,14 +210,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Conn<S> {
         Ok(buf)
     }
 
+    /// Gives up after `IO_TIMEOUT` without progress, however long the whole
+    /// takes (a message with attachments on a slow connection).
     pub async fn write_all(&mut self, data: &[u8]) -> Result<()> {
-        let io = &mut self.io;
-        tokio::time::timeout(IO_TIMEOUT, async move {
-            io.write_all(data).await?;
-            io.flush().await
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
+        for piece in data.chunks(32 * 1024) {
+            tokio::time::timeout(IO_TIMEOUT, self.io.write_all(piece)).await.map_err(|_| Error::Timeout)??;
+        }
+        tokio::time::timeout(IO_TIMEOUT, self.io.flush()).await.map_err(|_| Error::Timeout)??;
         Ok(())
     }
 

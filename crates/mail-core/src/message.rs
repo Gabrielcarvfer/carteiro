@@ -220,8 +220,19 @@ pub fn split_quoted(text: &str) -> (String, String) {
     (lines[..cut].join("\n").trim_end().to_string(), lines[cut..].join("\n").trim().to_string())
 }
 
-/// Parses "Name <a@b>, c@d; ..." into addresses.
+/// Parses "Name <a@b>, c@d; ..." into addresses; one that isn't valid is an error.
 pub fn parse_address_list(input: &str) -> Result<Vec<Addr>> {
+    address_entries(input).into_iter().map(|e| e.map_err(|p| Error::Other(format!("invalid email address: {p}")))).collect()
+}
+
+/// The valid addresses of a list still being typed (a draft's), leaving out
+/// whatever isn't an address yet.
+pub fn parse_address_list_lenient(input: &str) -> Vec<Addr> {
+    address_entries(input).into_iter().flatten().collect()
+}
+
+/// Each entry of an address list: an address, or the text that isn't one.
+fn address_entries(input: &str) -> Vec<std::result::Result<Addr, String>> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut in_quotes = false;
@@ -250,24 +261,76 @@ pub fn parse_address_list(input: &str) -> Result<Vec<Addr>> {
             && !email.starts_with('@')
             && !email.ends_with('@')
             && !email.chars().any(|c| c.is_whitespace() || c.is_control() || c == '<' || c == '>');
-        if !valid {
-            return Err(Error::Other(format!("invalid email address: {p}")));
-        }
-        out.push(Addr { name, email });
+        out.push(if valid { Ok(Addr { name, email }) } else { Err(p.to_string()) });
     }
-    Ok(out)
+    out
+}
+
+/// The reverse of `parse_address_list`: names with commas and the like are
+/// quoted, others (accents included) are left readable.
+pub fn format_address_list(list: &[Addr]) -> String {
+    let one = |a: &Addr| {
+        let name = a.name.replace(['"', '\r', '\n'], "");
+        if name.is_empty() {
+            a.email.clone()
+        } else if name.contains([',', ';', '<', '>', '@']) {
+            format!("\"{name}\" <{}>", a.email)
+        } else {
+            format!("{name} <{}>", a.email)
+        }
+    };
+    list.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
 pub struct Outgoing<'a> {
     pub from: &'a Addr,
     pub to: &'a [Addr],
     pub cc: &'a [Addr],
+    /// Only for drafts, which must remember them: never set when sending.
+    pub bcc: &'a [Addr],
     pub subject: &'a str,
     pub text: &'a str,
     pub in_reply_to: Option<&'a str>,
     pub references: &'a [String],
     /// An iCalendar REPLY sent along (answering an invitation).
     pub calendar: Option<&'a str>,
+    /// Attachments.
+    pub files: &'a [OutgoingFile],
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingFile {
+    pub name: String,
+    pub mime: String,
+    pub data: Vec<u8>,
+}
+
+/// One attachment as a MIME part (headers and base64 body).
+fn file_part(f: &OutgoingFile) -> String {
+    let token = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b));
+    let (kind, sub) = f.mime.split_once('/').unwrap_or_default();
+    // Messages and multiparts can't be base64; as a plain file they can.
+    let known = token(kind) && token(sub) && !kind.eq_ignore_ascii_case("message") && !kind.eq_ignore_ascii_case("multipart");
+    let mime = if known { f.mime.as_str() } else { "application/octet-stream" };
+    let name: String = f.name.chars().map(|c| if c.is_control() || c == '/' || c == '\\' { '_' } else { c }).collect();
+    let file_name = if name.is_ascii() {
+        format!("filename=\"{}\"", name.replace('"', "'"))
+    } else {
+        // RFC 2231, for accents.
+        let pct: String = name.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+        format!("filename*=UTF-8''{pct}")
+    };
+    let b64 = crate::b64::encode(&f.data);
+    let mut out = String::with_capacity(b64.len() + b64.len() / 38 + 300);
+    out.push_str(&format!("Content-Type: {mime}\r\nContent-Transfer-Encoding: base64\r\nContent-Disposition: attachment;\r\n {file_name}\r\n\r\n"));
+    let mut rest = b64.as_str();
+    while !rest.is_empty() {
+        let (line, more) = rest.split_at(rest.len().min(76));
+        out.push_str(line);
+        out.push_str("\r\n");
+        rest = more;
+    }
+    out
 }
 
 // ---- writing (RFC 5322 / 2045 / 2047) ------------------------------------------
@@ -386,7 +449,7 @@ pub fn build_message(m: &Outgoing<'_>) -> Result<(String, Vec<u8>)> {
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut rand).map_err(|_| Error::Other("no randomness".into()))?;
     let mid = format!("{}.{}@{}", now.as_secs(), crate::b64::encode_with(rand, crate::b64::URL_SAFE, false), domain);
 
-    for a in std::iter::once(m.from).chain(m.to).chain(m.cc) {
+    for a in std::iter::once(m.from).chain(m.to).chain(m.cc).chain(m.bcc) {
         crate::net::check_line(&a.name)?;
         crate::net::check_line(&a.email)?;
     }
@@ -405,6 +468,9 @@ pub fn build_message(m: &Outgoing<'_>) -> Result<(String, Vec<u8>)> {
     if !m.cc.is_empty() {
         h.push(address_header("Cc", m.cc));
     }
+    if !m.bcc.is_empty() {
+        h.push(address_header("Bcc", m.bcc));
+    }
     h.push(format!("Subject: {}", encode_header_text(m.subject)));
     h.push(format!("Message-ID: <{mid}>"));
     if let Some(parent) = m.in_reply_to {
@@ -416,6 +482,20 @@ pub fn build_message(m: &Outgoing<'_>) -> Result<(String, Vec<u8>)> {
     h.push("MIME-Version: 1.0".into());
     let mut out;
     match m.calendar {
+        None if !m.files.is_empty() => {
+            let boundary = format!("=_carteiro_{}", crate::b64::encode_with(&mid, crate::b64::URL_SAFE, false).chars().rev().take(24).collect::<String>());
+            h.push(format!("Content-Type: multipart/mixed; boundary=\"{boundary}\""));
+            out = h.join("\r\n");
+            out.push_str(&format!(
+                "\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n{}\r\n",
+                quoted_printable(m.text)
+            ));
+            for f in m.files {
+                out.push_str(&format!("--{boundary}\r\n"));
+                out.push_str(&file_part(f));
+            }
+            out.push_str(&format!("--{boundary}--\r\n"));
+        }
         None => {
             h.push("Content-Type: text/plain; charset=utf-8".into());
             h.push("Content-Transfer-Encoding: quoted-printable".into());
@@ -456,6 +536,28 @@ mod tests {
         assert_eq!(m.subject, "Re: Plans");
         assert_eq!(m.date, 1727776800);
         assert_eq!(m.snippet, "Sounds good!");
+    }
+
+    #[test]
+    fn attachments_round_trip() {
+        let me = Addr { name: String::new(), email: "me@x.org".into() };
+        let data: Vec<u8> = (0..10_000u32).map(|i| (i * 7 % 256) as u8).collect();
+        let f = |name: &str, mime: &str, data: &[u8]| OutgoingFile { name: name.into(), mime: mime.into(), data: data.into() };
+        let files = [
+            f("relatório \"final\".pdf", "application/pdf", &data),
+            f("a\r\nX-Evil: 1/b.txt", "text/plain\r\nX-Evil: 1", b"hi"),
+            f("mail.eml", "message/rfc822", b"Subject: x\r\n\r\ny"),
+            f("empty", "", b""),
+        ];
+        let (_, raw) = build_message(&Outgoing { from: &me, to: &[], cc: &[], bcc: &[], subject: "s", text: "Olá", in_reply_to: None, references: &[], calendar: None, files: &files }).unwrap();
+        assert!(!raw.windows(9).any(|w| w == b"\r\nX-Evil"), "no injected header");
+        assert_eq!(parse_body(&raw).text.unwrap().trim_end(), "Olá");
+        assert!(parse_meta(&raw).has_attachments);
+        let got = all_attachments(&raw);
+        assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["relatório \"final\".pdf", "a__X-Evil: 1_b.txt", "mail.eml", "empty"]);
+        for (g, f) in got.iter().zip(&files) {
+            assert_eq!(g.1, f.data, "{}", f.name);
+        }
     }
 
     // Message ids a sender folded across lines, padded or mangled: the
@@ -548,11 +650,13 @@ mod tests {
             from: &from,
             to: &to,
             cc: &[],
+            bcc: &[],
             subject: "Reunião — próxima semana",
             text: body,
             in_reply_to: None,
             references: &[],
             calendar: None,
+            files: &[],
         })
         .unwrap();
         assert!(bytes.is_ascii(), "message must be 7-bit on the wire");
@@ -568,7 +672,7 @@ mod tests {
     #[test]
     fn rejects_header_injection() {
         let from = Addr { name: "x".into(), email: "x@y.org".into() };
-        let r = build_message(&Outgoing { from: &from, to: &[], cc: &[], subject: "hi\r\nBcc: victim@z.org", text: "", in_reply_to: None, references: &[], calendar: None });
+        let r = build_message(&Outgoing { from: &from, to: &[], cc: &[], bcc: &[], subject: "hi\r\nBcc: victim@z.org", text: "", in_reply_to: None, references: &[], calendar: None, files: &[] });
         assert!(r.is_err());
     }
 
@@ -586,11 +690,13 @@ mod tests {
             from: &from,
             to: &to,
             cc: &[],
+            bcc: &[],
             subject: "Re: Plans",
             text: "Sure",
             in_reply_to: Some("p@x"),
             references: &refs,
             calendar: None,
+            files: &[],
         })
         .unwrap();
         let m = parse_meta(&bytes);
@@ -626,7 +732,7 @@ mod injection_tests {
         let meta = parse_meta(raw);
         let from = Addr { name: String::new(), email: "me@x.org".into() };
         let to = [Addr { name: String::new(), email: "a@x.org".into() }];
-        let out = Outgoing { from: &from, to: &to, cc: &[], subject: &meta.subject, text: "hi", in_reply_to: None, references: &[], calendar: None };
+        let out = Outgoing { from: &from, to: &to, cc: &[], bcc: &[], subject: &meta.subject, text: "hi", in_reply_to: None, references: &[], calendar: None, files: &[] };
         match build_message(&out) {
             Err(_) => {}
             Ok((_, msg)) => {
@@ -641,7 +747,7 @@ mod injection_tests {
         let from = Addr { name: "Me".into(), email: "me@y.org".into() };
         let to = [Addr { name: String::new(), email: "ana@x.org".into() }];
         let ics = "BEGIN:VCALENDAR\r\nMETHOD:REPLY\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20261117T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
-        let (_, bytes) = build_message(&Outgoing { from: &from, to: &to, cc: &[], subject: "Accepted: Sync", text: "Me has accepted.", in_reply_to: None, references: &[], calendar: Some(ics) }).unwrap();
+        let (_, bytes) = build_message(&Outgoing { from: &from, to: &to, cc: &[], bcc: &[], subject: "Accepted: Sync", text: "Me has accepted.", in_reply_to: None, references: &[], calendar: Some(ics), files: &[] }).unwrap();
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("multipart/alternative") && text.contains("text/calendar; method=REPLY"));
         let parts = crate::invites::calendar_parts(&bytes);

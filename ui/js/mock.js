@@ -99,6 +99,17 @@ let contacts = [
   { id: 3, source_id: 1, read_only: false, uid: "c", name: "Carol Lima", emails: ["carol@example.org", "c.lima@work.example"], phones: [], organization: "", notes: "" },
 ];
 
+// Drafts saved in this session, and the files attached to them.
+const drafts = new Map();
+const draftFiles = new Map();
+let nextId = 5000;
+const draftView = ([id, d]) => {
+  const list = (t) => t.split(",").map((x) => x.trim().match(/^(?:(.*?)\s*<)?([^<>\s]+@[^<>\s]+?)>?$/)).filter(Boolean).map((x) => ({ name: x[1] ?? "", email: x[2] }));
+  return { ...msg(id, d.key, ["Demo User", "demo@example.com"], d.draft.subject, d.draft.body, now - d.at), folder: "Drafts", account_id: d.account,
+    to: list(d.draft.to), cc: list(d.draft.cc), bcc: list(d.draft.bcc), has_attachments: d.draft.files.length > 0, draft: true };
+};
+const draftsOf = (key) => [...drafts].filter(([, d]) => d.key === key).map(draftView);
+
 export async function mock(cmd, a) {
   await new Promise((r) => setTimeout(r, 50));
   switch (cmd) {
@@ -112,18 +123,48 @@ export async function mock(cmd, a) {
     case "save_attachment":
       // Checking and saving takes a moment in the app.
       window.__saves = (window.__saves ?? 0) + 1;
-      await new Promise((r) => setTimeout(r, 400));
+      await new Promise((r) => setTimeout(r, 800));
       return `/storage/emulated/0/Download/Carteiro/Quarterly_planning_agenda_final_version_with_everyones_comments_${a.index}.pdf`;
     case "export_mail": return ["/home/demo/Downloads/Carteiro mail 2026-11-08 0130", [{ path: "/home/demo/Downloads/Carteiro mail 2026-11-08 0130/demo@example.com", folders: 5, messages: 1234, skipped: 0 }]];
     case "export_settings": return "/home/demo/Downloads/Carteiro settings 2026-11-08 0130.json";
     case "import_settings": return { report: { accounts_added: ["demo@new.example"], accounts_existing: ["demo@example.com"], needs_password: ["demo@new.example"], needs_sign_in: [], rules_added: 3, calendars_added: 1, calendars_to_readd: ["Work CalDAV"] }, ui: { week_start: "1", theme: "dark" } };
     case "get_settings": return structuredClone(appSettings);
     case "set_settings": Object.assign(appSettings, a.config); return null;
-    case "send_message": return "sent";
+    case "send_message":
+      if (window.__sendFails) throw window.__sendFails;
+      (window.__sent ??= []).push({ account: a.accountId, ...a.draft, files: a.draft.files.map((f) => draftFiles.get(f).name) });
+      drafts.delete(a.draftId);
+      return "sent";
+    case "save_draft": {
+      (window.__draftSaves ??= []).push(a.upload);
+      const id = drafts.has(a.id) && drafts.get(a.id).account === a.accountId ? a.id : nextId++;
+      if (id !== a.id) drafts.delete(a.id);
+      const parent = Object.keys(threads).find((k) => threads[k].some((m) => m.id === a.draft.reply_to_message));
+      drafts.set(id, { draft: structuredClone(a.draft), account: a.accountId, at: Math.floor(Date.now() / 1000), key: parent ?? `d${id}` });
+      return id;
+    }
+    case "load_draft": {
+      const d = drafts.get(a.id);
+      if (!d) throw "This draft isn't here any more (sent or deleted)";
+      return { ...structuredClone(d.draft), attachments: d.draft.files.map((f) => draftFiles.get(f)), partial: false };
+    }
+    case "attach_piece": {
+      const f = draftFiles.get(a.id) ?? { id: nextId++, name: a.name, mime: a.mime, size: 0, danger: /\.exe$/i.test(a.name) ? "program" : null };
+      f.size += atob(a.data).length;
+      draftFiles.set(f.id, f);
+      return { ...f };
+    }
+    case "attach_from_message": {
+      const f = Object.values(threads).flat().find((m) => m.id === a.messageId).attachments[a.index];
+      if (f.danger) throw `Blocked: ${f.danger}`;
+      const c = { ...f, id: nextId++ };
+      draftFiles.set(c.id, c);
+      return c;
+    }
     case "guess_settings": return { incoming_protocol: "imap", incoming: account.incoming, smtp: account.smtp, note: null };
     case "add_account": return { ...a.account, id: 2 };
     case "sync_account": return { new_messages: 0, moved_by_rules: 0, folders: folders.length, errors: [] };
-    case "list_folders": return folders;
+    case "list_folders": return folders.map((f) => (f.special === "drafts" ? { ...f, total: [...drafts.values()].filter((d) => d.account === a.accountId).length } : f));
     case "load_older": return 0;
     case "search_hits": {
       const words = a.query.toLowerCase().split(/\s+/).filter((w) => w && !w.includes(":"));
@@ -134,6 +175,11 @@ export async function mock(cmd, a) {
     }
     case "thread_ids": return (threads[a.threadKey] ?? []).map((m) => m.id);
     case "list_threads": {
+      if (a.folder === "Drafts") {
+        return a.offset > 0 ? [] : [...drafts].filter(([, d]) => d.account === a.accountId).map(draftView).map((m) => ({
+          thread_key: m.thread_key, subject: m.subject, participants: [...m.to, ...m.cc].map((p) => p.name || p.email), snippet: m.snippet,
+          last_date: m.date, count: 1, unread: 0, flagged: false, has_attachments: m.has_attachments, latest_id: m.id }));
+      }
       if (a.folder !== "INBOX" || a.offset > 0) return [];
       // A small subset of the engine's search syntax.
       const words = (a.query ?? "").toLowerCase().split(/\s+/).filter(Boolean);
@@ -145,7 +191,7 @@ export async function mock(cmd, a) {
         .filter((t) => !words.includes("has:attachment") || t.has_attachments)
         .sort((x, y) => y.last_date - x.last_date);
     }
-    case "open_thread": return structuredClone(threads[a.threadKey] ?? []);
+    case "open_thread": return structuredClone([...(threads[a.threadKey] ?? []), ...draftsOf(a.threadKey)]);
     case "contact_threads": {
       const want = a.emails.map((e) => e.toLowerCase());
       const has = (m) => [m.from, ...m.to, ...m.cc].some((p) => want.includes(p.email.toLowerCase()));
@@ -153,6 +199,7 @@ export async function mock(cmd, a) {
         .map((k) => ({ ...summary(k), account_id: 1, folder: "INBOX" })).sort((x, y) => y.last_date - x.last_date);
     }
     case "delete_messages": case "move_messages":
+      for (const id of a.ids) drafts.delete(id);
       for (const [k, t] of Object.entries(threads)) { const left = t.filter((m) => !a.ids.includes(m.id)); if (left.length) threads[k] = left; else delete threads[k]; }
       return null;
     case "set_flag":
@@ -181,7 +228,9 @@ export async function mock(cmd, a) {
     case "import_contacts": return { added: 2, merged: 1 };
     case "export_contacts": return "~/Downloads/Carteiro/Carteiro contacts.vcf";
     case "sync_contacts": return [];
-    case "suggest_addresses": return contacts.flatMap((c) => c.emails.map((e) => [c.name, e])).filter(([n, e]) => (n + " " + e).toLowerCase().includes(a.prefix.toLowerCase())).slice(0, 8);
+    case "suggest_addresses":
+      if (!a.prefix) return [["Marta Ribeiro", "marta@studio.example"], ["Bruno Lima", "bruno@example.com"]];
+      return contacts.flatMap((c) => c.emails.map((e) => [c.name, e])).filter(([n, e]) => (n + " " + e).toLowerCase().includes(a.prefix.toLowerCase())).slice(0, 8);
     case "set_rsvp": for (const t of Object.values(threads)) for (const m of t) for (const e of m.invites ?? []) if (e.id === a.eventId) e.rsvp = a.rsvp;
       for (const e of events) if (e.id === a.eventId) e.rsvp = a.rsvp;
       return null;

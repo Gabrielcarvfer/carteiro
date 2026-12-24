@@ -2,8 +2,10 @@
 // (ui/js/mock.js) and checks the features end to end, on a desktop-sized and
 // a phone-sized window. No packages needed: Node 22+ and a Chromium build.
 //
-//   node scripts/ui-test.mjs /path/to/chrome
+//   node scripts/ui-test.mjs /path/to/chrome [desktop|phone] [writing|others]
 //
+// (Everything one after the other, or just one size, or one part of it, so
+// runs can go in parallel.)
 // Serves ui/ itself on a free local port; exits non-zero on any failure.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
@@ -61,8 +63,199 @@ async function page(width, height, mobile) {
   await sleep(1500);
 }
 
+// Composing, recipients, drafts and attachments.
+async function writingTests(label, w, h, mobile) {
+  await page(w, h, mobile);
+  const press = async (key, mods = 0, code = { Enter: 13, Tab: 9, Backspace: 8, Escape: 27, ArrowDown: 40 }[key] ?? key.toUpperCase().charCodeAt(0)) => {
+    const text = key === "Enter" ? { text: "\r" } : {};
+    await send("Input.dispatchKeyEvent", { type: "keyDown", key, windowsVirtualKeyCode: code, modifiers: mods, ...(mods ? {} : text) });
+    await send("Input.dispatchKeyEvent", { type: "keyUp", key, windowsVirtualKeyCode: code, modifiers: mods });
+    await sleep(60);
+  };
+  const type = async (t) => { await send("Input.insertText", { text: t }); await sleep(300); };
+  const chips = (f) => js(`[...document.querySelectorAll("#compose .rcpt[data-field=${f}] .rc")].map((c) => c.title)`);
+  const focus = (sel) => js(`document.querySelector(${JSON.stringify(sel)}).focus()`);
+  const compose = async () => { await js(`document.querySelector(${mobile ? `".fab"` : `"[data-click=compose].new"`}).click()`); await sleep(200); };
+  const openDrafts = async () => { await js(`document.querySelector(".folder[data-name=Drafts]").click()`); await sleep(400); };
+  const toastText = () => js(`document.querySelector("#toast").textContent`);
+  const files = (sel, list) => js(`(() => { const d = new DataTransfer(); for (const [n, s] of ${JSON.stringify(list)}) d.items.add(new File([new Uint8Array(s)], n)); const el = document.querySelector(${JSON.stringify(sel)}); el.files = d.files; el.dispatchEvent(new Event("change", { bubbles: true })); })()`);
+
+  await test("compose: addresses become chips, from suggestions, typing and pasting", async () => {
+    await compose();
+    expect(await js(`document.activeElement.closest(".rcpt")?.dataset.field`) === "to", "To isn't focused");
+    await type("mar");
+    expect(await js(`document.querySelector("#suggest-to li.on b")?.textContent`) === "Mar", "no highlighted suggestion");
+    await press("Enter");
+    // Faster than the lookup: Enter waits for it.
+    await send("Input.insertText", { text: "bru" }); await press("Enter"); await sleep(300);
+    await type("new@person.example,");
+    let to = await chips("to");
+    expect(to.length === 3 && to[0].startsWith("Marta Ribeiro <") && to[1].startsWith("Bruno Lima <") && to[2] === "new@person.example", `chips: ${to}`);
+    await press("Backspace");
+    expect((await chips("to")).length === 3, "one Backspace must only mark the address");
+    await press("Backspace");
+    expect((await chips("to")).length === 2, "second Backspace removes it");
+    await click("[data-click=rcpt-show][data-field=cc]"); await sleep(50);
+    await js(`(() => { const d = new DataTransfer(); d.setData("text/plain", 'Souza, Ana <ana@example.com>\\n"Lee, Bo" <bo@x.example>; zed@x.example'); document.activeElement.dispatchEvent(new ClipboardEvent("paste", { clipboardData: d, bubbles: true, cancelable: true })); })()`);
+    const cc = await chips("cc");
+    expect(cc.join("|") === '"Souza, Ana" <ana@example.com>|"Lee, Bo" <bo@x.example>|zed@x.example', `pasted: ${cc.join("|")}`);
+  });
+  await test("compose: Escape closes the suggestions, not the message; tapping one adds it", async () => {
+    await focus("#compose .rcpt[data-field=cc] input");
+    await type("zoe"); await press("Escape");
+    expect(await js(`!!document.querySelector(".compose") && document.querySelector("#suggest-cc").hidden`), "message closed, or list still open");
+    await js(`document.activeElement.value = ""`); await type("zoe");
+    const [x, y] = await js(`(() => { const r = document.querySelector("#suggest-cc li").getBoundingClientRect(); return [r.left + 30, r.top + r.height / 2]; })()`);
+    for (const t of ["mousePressed", "mouseReleased"]) await send("Input.dispatchMouseEvent", { type: t, x, y, button: "left", clickCount: 1 });
+    await sleep(150);
+    expect((await chips("cc")).some((c) => c.startsWith("Zoe Martins")), "not added");
+  });
+  await test("compose: choose people from the contacts; one address sits in one field", async () => {
+    await click(".rcpt[data-field=to] [data-click=rcpt-pick]"); await sleep(300);
+    expect(await js(`document.querySelector("#picker-list h3").textContent`) === "You write to most", "frequent people missing");
+    await js(`(() => { const i = document.querySelector("[data-input=pick-search]"); i.value = "zoe"; i.dispatchEvent(new Event("input", { bubbles: true })); })()`); await sleep(400);
+    await click("#picker-list .pick-fields [data-field=bcc]"); await sleep(50);
+    expect((await chips("bcc")).length === 1 && !(await chips("cc")).some((c) => c.startsWith("Zoe")), "not moved from Cc to Bcc");
+    await press("Escape");
+    expect(await js(`!!document.querySelector(".compose") && !document.querySelector("#modal").childElementCount`), "Escape should close only the picker");
+  });
+  await test("compose: fits the window without sideways scrolling", async () => {
+    const r = await js(`(() => { const c = document.querySelector(".compose"), f = c.querySelector("footer").getBoundingClientRect(); return [c.scrollWidth - c.clientWidth, f.bottom <= innerHeight + 1, c.querySelector("textarea").clientHeight]; })()`);
+    expect(r[0] <= 0 && r[1] && r[2] > 80, `overflow ${r}`);
+  });
+  await test("drafts: saved while typing, kept on closing, opened again as they were", async () => {
+    await js(`window.__draftSaves = []`);
+    await focus("#compose [name=subject]"); await type("Trip");
+    await focus("#compose [name=body]"); await type("Hello there"); await sleep(1200);
+    expect(await js(`window.__draftSaves.length >= 1 && window.__draftSaves.every((u) => !u)`), "no autosave on this device");
+    expect(/^Draft saved/.test(await js(`document.querySelector("#compose-status").textContent`)), "status not shown");
+    await focus("#compose .rcpt[data-field=to] input"); await type("half-ty");
+    await files("#compose [name=att-file]", [["notes.txt", 1500], ["run.exe", 10]]); await sleep(500);
+    expect(await js(`document.querySelectorAll(".compose-files .att").length`) === 2, "files not added");
+    await click("[data-click=att-remove][data-i='1']");
+    await press("Escape"); await sleep(50); // (closes the suggestions first, if open)
+    await js(`document.querySelector("[data-click=compose-close]")?.click()`); await sleep(500);
+    expect(await js(`!document.querySelector(".compose")`), "still open");
+    expect(await toastText() === "Saved to Drafts" && await js(`window.__draftSaves.at(-1) === true`), "not saved to the server on closing");
+    await openDrafts();
+    const item = await js(`document.querySelector("#threads .item .who").textContent.trim()`);
+    expect(item.startsWith("Draft") && item.includes("Marta Ribeiro"), `listed as: ${item}`);
+    await click("#threads .item"); await sleep(400);
+    expect((await chips("to")).length === 2 && (await chips("cc")).length === 3 && (await chips("bcc")).length === 1, "recipients lost");
+    expect(await js(`document.querySelector("#compose .rcpt[data-field=to] input").value`) === "half-ty", "half-typed address lost");
+    expect(await js(`document.querySelector("#compose [name=body]").value`) === "Hello there", "text lost");
+    expect(await js(`document.querySelector(".compose-files .att").textContent.includes("notes.txt")`), "attachment lost");
+    // Nothing changed: closing doesn't save it again.
+    await js(`window.__draftSaves = []`); await click("[data-click=compose-close]"); await sleep(300);
+    expect(await js(`window.__draftSaves.length`) === 0, "saved without a change");
+  });
+  await test("sending: checks addresses, comes back if it fails, leaves no draft behind", async () => {
+    await click("#threads .item"); await sleep(400);
+    await click("[data-click=send]"); await sleep(100);
+    expect(/half-ty.*isn't an email/.test(await js(`document.querySelector("#compose .error").textContent`)), "bad address not refused");
+    await js(`document.querySelector("#compose .rcpt[data-field=to] input").value = ""`);
+    await js(`window.__sendFails = "server said no"`);
+    await click("[data-click=send]"); await sleep(600);
+    expect(/server said no/.test(await js(`document.querySelector("#compose .error")?.textContent ?? ""`)), "message didn't come back");
+    expect(await js(`document.querySelector("#compose [name=body]").value`) === "Hello there", "text lost after failing");
+    await js(`delete window.__sendFails`);
+    await press("Enter", 2); await sleep(600);
+    const m = await js(`window.__sent?.[0]`);
+    expect(m && m.files.join() === "notes.txt" && m.to.includes("bruno@example.com") && m.bcc.includes("zoe@example.org"), `sent: ${JSON.stringify(m)}`);
+    expect(await js(`document.querySelectorAll("#threads .item").length`) === 0, "draft still listed");
+  });
+  await test("no subject asks first; an untouched or empty message leaves no draft", async () => {
+    await js(`window.__draftSaves = []`);
+    await compose(); await press("Escape"); await sleep(200);
+    expect(await js(`!document.querySelector(".compose") && window.__draftSaves.length === 0`), "empty message saved");
+    await compose(); await type("ana@example.com,"); await click("[data-click=send]"); await sleep(100);
+    expect(/without a subject/.test(await js(`document.querySelector(".ask p")?.textContent ?? ""`)), "not asked");
+    await click(".ask [data-ask=no]"); await sleep(50);
+    expect(await js(`document.activeElement.name`) === "subject", "subject not focused");
+    await click("[data-click=compose-discard]"); await sleep(50); await click(".ask [data-ask=yes]"); await sleep(400);
+    expect(await js(`document.querySelectorAll("#threads .item").length`) === 0, "discarded draft still listed");
+  });
+  await test("replying: a draft stays in its conversation, and starting another keeps it", async () => {
+    await page(w, h, mobile);
+    await clickText(".item", "Q3 planning"); await sleep(700);
+    await click(".quick-reply [data-click=reply]"); await sleep(200);
+    await click("[data-click=compose-close]"); await sleep(300);
+    expect(await js(`!window.__draftSaves`), "an untouched reply was saved");
+    await click(".quick-reply [data-click=reply]"); await sleep(200);
+    expect(await js(`document.activeElement.name === "body" && document.activeElement.selectionStart === 0`), "cursor not above the quote");
+    await type("On my way");
+    await js(`document.querySelector("[data-click=compose]").click()`); await sleep(600);
+    expect(await js(`document.querySelector("#compose [name=body]").value`) === "", "a new message should be empty");
+    await click("[data-click=compose-close]"); await sleep(400);
+    expect(await js(`document.querySelector(".draft-card .small")?.textContent.startsWith("On my way")`), "reply lost, or not shown in its conversation");
+    await click(".draft-card [data-click=draft-open]"); await sleep(400);
+    await click("[data-click=send]"); await sleep(600);
+    expect(await js(`window.__sent[0].reply_to_message`) === 3, "no longer a reply");
+    expect(await js(`!document.querySelector(".draft-card")`), "draft card stayed after sending");
+  });
+  await test("forwarding takes the files along, except dangerous ones", async () => {
+    await js(`document.querySelector("#msg-3 [data-click=forward], .quick-reply [data-click=forward]").click()`); await sleep(500);
+    expect(await js(`document.querySelectorAll(".compose-files .att").length`) === 2, "files not brought along");
+    await click("[data-click=compose-close]"); await sleep(300);
+    expect(await js(`!document.querySelector(".draft-card")`) && await toastText() !== "Saved to Drafts", "untouched forward saved as a draft");
+  });
+  if (!mobile) await test("the compose window minimizes, and drops take files", async () => {
+    await compose(); await type("x");
+    await click("[data-click=compose-min]"); await sleep(50);
+    expect(await js(`document.querySelector(".compose").offsetHeight`) < 70, "not minimized");
+    await click(".compose header .title"); await sleep(50);
+    expect(await js(`document.querySelector(".compose").offsetHeight`) > 300, "not restored");
+    await js(`(() => { const d = new DataTransfer(); d.items.add(new File(["hi"], "drop.txt")); document.querySelector("#compose .rcpt-box").dispatchEvent(new DragEvent("drop", { dataTransfer: d, bubbles: true, cancelable: true })); })()`); await sleep(300);
+    expect(await js(`document.querySelector(".compose-files").textContent.includes("drop.txt")`), "dropped file not attached");
+  });
+  await test("recipients: clicking a field lists people, and stays open to choose several", async () => {
+    await page(w, h, mobile); await compose();
+    const n = () => js(`document.querySelectorAll("#suggest-to:not([hidden]) li[data-i]").length`);
+    expect(await n() === 0, "list open before a click");
+    await click("#compose .rcpt[data-field=to] input"); await sleep(250);
+    const before = await n();
+    expect(before > 4, `only ${before} people listed`);
+    for (let i = 0; i < 3; i++) { await click("#suggest-to li"); await sleep(250); }
+    expect((await chips("to")).length === 3 && await n() === before - 3, "list closed, or chosen people still listed");
+  });
+  await test("recipients: bubbles can be put in another order and field", async () => {
+    await press("Escape");
+    const at = (f, i, dx) => js(`(() => { const r = document.querySelectorAll("#compose .rcpt[data-field=${f}] .rc")[${i}].getBoundingClientRect(); return [r.left + r.width * ${dx}, r.top + r.height / 2]; })()`);
+    const drag = async ([x, y], [X, Y]) => {
+      const go = (type, x, y) => mobile
+        ? send("Input.dispatchTouchEvent", { type: { down: "touchStart", move: "touchMove", up: "touchEnd" }[type], touchPoints: type === "up" ? [] : [{ x, y }] })
+        : send("Input.dispatchMouseEvent", { type: { down: "mousePressed", move: "mouseMoved", up: "mouseReleased" }[type], x, y, button: "left", buttons: type === "up" ? 0 : 1, clickCount: 1 });
+      await go("down", x, y); if (mobile) await sleep(400);
+      await go("move", (x + X) / 2, (y + Y) / 2); await go("move", X, Y); await sleep(50);
+      await go("up", X, Y); await sleep(150);
+    };
+    const [a, b, c] = await chips("to");
+    await drag(await at("to", 2, 0.3), await at("to", 0, 0.1));
+    expect((await chips("to")).join("|") === [c, a, b].join("|"), `after dragging: ${await chips("to")}`);
+    expect(await js(`!document.querySelector(".rc.ghost, .rc.lifted, .ins-before") && document.querySelector("#compose .rcpt[data-field=to] input").value === ""`), "leftovers, or opened for editing");
+    await drag(await at("to", 0, 0.3), await js(`(() => { const r = document.querySelector("[data-click=rcpt-show][data-field=cc]").getBoundingClientRect(); return [r.left + 5, r.top + 5]; })()`));
+    expect((await chips("cc")).join() === c && (await chips("to")).length === 2, "not moved to Cc");
+    await focus("#compose .rcpt[data-field=to] input");
+    await press("ArrowLeft", 0, 37); await press("ArrowLeft", 2, 37);
+    expect((await chips("to")).join("|") === [b, a].join("|"), "Ctrl+Left didn't move it");
+    await js(`document.querySelector("[data-click=compose-close]").click()`); await sleep(400); await openDrafts();
+    await click("#threads .item"); await sleep(400);
+    expect((await chips("to")).join("|") === [b, a].join("|"), "order not kept in the draft");
+    await click("#compose .rcpt[data-field=to] input"); await sleep(300);
+    if (process.env.SHOTS) await (await import("node:fs/promises")).writeFile(`${process.env.SHOTS}/${label}-list.png`, Buffer.from((await send("Page.captureScreenshot", {})).result.data, "base64"));
+    await press("Escape"); await click("[data-click=compose-close]"); await sleep(200);
+  });
+  await test("mailto links fill in a message", async () => {
+    const m = await js(`import("./js/compose.js").then((c) => c.mailtoFields("mailto:a+b@x.example,c%40x.example?subject=Hi%20you&cc=d@x.example&body=1%0D%0A2"))`);
+    expect(m.to === "a+b@x.example,c@x.example" && m.subject === "Hi you" && m.cc === "d@x.example" && m.body === "1\n2", JSON.stringify(m));
+  });
+}
+
+const part = process.argv[4];
 for (const [label, w, h, mobile] of [["desktop", 1280, 860, false], ["phone", 390, 844, true]]) {
+  if (process.argv[3] && process.argv[3] !== label) continue;
   console.log(`# ${label}`);
+  if (part === "writing") { await writingTests(label, w, h, mobile); continue; }
 
   await page(w, h, mobile);
   await test("flag in an open conversation changes at once", async () => {
@@ -211,7 +404,7 @@ for (const [label, w, h, mobile] of [["desktop", 1280, 860, false], ["phone", 39
     expect(await js(`!!${spinner}`), "no spinner while saving");
     await js(`${spinner}.click()`); await sleep(50);
     expect(/agenda\.pdf/.test(await js(`document.querySelector("#activity:not([hidden])")?.textContent ?? ""`)), "the panel doesn't list the task");
-    await sleep(350);
+    await sleep(700);
     expect(await js(`!${spinner} && document.querySelector("#activity").hidden`), "spinner or panel stayed after the task ended");
     expect(await js(`window.__saves`) === 1, `saved ${await js("window.__saves")} times`);
     expect(await js(`${chip}.textContent.includes("saved")`), "not shown as saved");
@@ -468,6 +661,7 @@ for (const [label, w, h, mobile] of [["desktop", 1280, 860, false], ["phone", 39
   await test("sign-in buttons hidden when the build has no app IDs", async () => {
     expect(await js(`document.body.classList.contains("no-google") && document.body.classList.contains("no-microsoft")`), "not hidden");
   });
+  if (part !== "others") await writingTests(label, w, h, mobile);
 }
 
 if (errors.length) { failed++; console.log(`FAIL page errors:\n     ${errors.join("\n     ")}`); }

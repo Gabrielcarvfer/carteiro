@@ -7,7 +7,8 @@ import { api } from "./api.js";
 import { $, ask, html, on, put } from "./dom.js";
 import { avatar, icon, shortDate } from "./format.js";
 import { activityButton, showMessage, syncLayer, toast } from "./app.js";
-import { openCompose } from "./dialogs.js";
+import { openCompose } from "./compose.js";
+import { formatAddr } from "./recipients.js";
 
 const K = { query: "", list: [], sources: [], selected: null, jumper: false, threads: null };
 
@@ -143,7 +144,7 @@ function detail(c) {
       ${avatar(c.name, 64)}
       <h1>${c.name}</h1>
       ${c.organization ? html`<p class="muted">${c.organization}</p>` : ""}
-      ${c.emails.map((e) => html`<p><button class="linkish" data-click="ct-mail" data-to="${e}">${icon("compose", 14)} ${e}</button></p>`)}
+      ${c.emails.map((e) => html`<p><button class="linkish" data-click="ct-mail" data-to="${formatAddr({ name: c.name, email: e })}">${icon("compose", 14)} ${e}</button></p>`)}
       ${c.phones.map((p) => html`<p>${p}</p>`)}
       ${c.notes ? html`<pre class="text">${c.notes}</pre>` : ""}
       <p class="muted small">${origin(c)}</p>
