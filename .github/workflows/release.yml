@@ -251,7 +251,7 @@ jobs:
           printf '%s\n' "$UPDATE_SIGNING_KEY" > ../update-key.pem
           openssl pkeyutl -sign -rawin -inkey ../update-key.pem -in latest.json | base64 -w0 > latest.json.sig
           rm -f ../update-key.pem
-      - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+      - uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           generate_release_notes: true
           fail_on_unmatched_files: true
